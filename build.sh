@@ -147,6 +147,8 @@ RATE_INTERVAL=20
 
 # 验证码并发数
 MAX_CAPTCHA_CONCURRENT=3
+
+# 极验滑动验证码可选配置见 backend-web/.env.example，未填写沿用默认值。
 ENVEOF
     echo -e "${GREEN}✓ 已生成 .env 文件，如需修改请编辑后重新运行${NC}"
     echo ""
@@ -191,7 +193,7 @@ build_images() {
     echo -e "${GREEN}✓ WebSocket 镜像构建完成${NC}"
     echo ""
 
-    echo -e "${CYAN}>>> 构建 Scheduler 镜像（含Playwright）...${NC}"
+    echo -e "${CYAN}>>> 构建 Scheduler 镜像...${NC}"
     $DC_CMD build scheduler
     echo -e "${GREEN}✓ Scheduler 镜像构建完成${NC}"
     echo ""

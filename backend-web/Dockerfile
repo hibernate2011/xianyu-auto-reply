@@ -1,17 +1,11 @@
 # Backend-Web 服务 Dockerfile
 # 单阶段构建，直接使用Python源码
 #
-# 体积优化说明（详见 PR 描述）：
-#   1. 系统基础包层与 scheduler / websocket 保持完全一致，三个镜像可以复用同一层；
-#   2. gcc / libc6-dev 只在 pip 安装期间存在，同层安装并卸载，不会残留在镜像里；
-#   3. playwright 先用 --with-deps 装一轮系统依赖，patchright 复用这些依赖，
-#      不再触发第二次 apt 安装；
-#   4. 每层结束都清理 apt lists 与缓存，避免无谓残留。
+# 浏览器操作通过内部 HTTP 委托给 WebSocket 服务。
 
 # 基础镜像走 docker.io 官方名（由 buildx 的 buildkitd 镜像加速配置拉取，见流水线 BUILDKIT 配置）
 FROM python:3.11-slim
 
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app
@@ -24,11 +18,14 @@ RUN pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
 
 WORKDIR /app
 
-# 系统基础包：三个服务保持完全一致的命令，这层才能跨镜像复用
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl ca-certificates \
-        fonts-dejavu-core fonts-liberation \
+# 系统基础包：三个后端镜像共用该构建层
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && update-ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# 图片验证码使用的字体。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        fonts-dejavu-core fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 # 复制项目源码
@@ -47,11 +44,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
     && pip install --no-cache-dir -r /tmp/requirements.txt \
     && apt-get purge -y --auto-remove gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/* /root/.cache
-
-# 浏览器：playwright 安装系统依赖，patchright 复用同一套依赖，避免第二次 apt
-RUN python -m playwright install --with-deps chromium \
-    && python -m patchright install chromium \
-    && rm -rf /var/lib/apt/lists/* /root/.cache/ms-playwright/.links
 
 # 创建日志目录
 RUN mkdir -p /app/backend-web/logs /app/static/uploads

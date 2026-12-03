@@ -4,18 +4,21 @@
 功能：
 1. 幂等补齐通知类型字段与软删除字段
 2. 迁移失败时明确阻止服务带病启动
-3. 仅新增字段并保留全部历史通知数据
+3. 停用已失去所属账号的通知绑定并保留历史记录
 4. 幂等补齐上新监控邮件的触发操作字典
 """
 from __future__ import annotations
 
 from loguru import logger
-from sqlalchemy import text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateTable
 
+from common.db.query_conditions import not_deleted
 from common.models.listing_monitor_item import ListingMonitorRecommendation
+from common.models.message_notification import MessageNotification
+from common.models.xy_account import XYAccount
 from common.services.email_log_service import EMAIL_OPERATION_MONITOR_AI_NOTIFICATION, EMAIL_OPERATION_MONITOR_NOTIFICATION
 from common.services.monitor_openrouter_config import monitor_openrouter_keys
 from common.services.notification_types import MONITOR_AI_NOTIFICATION_TYPE, NOTIFICATION_TYPE_DICTIONARY
@@ -49,7 +52,7 @@ NOTIFICATION_INDEXES = (
 
 
 async def ensure_notification_schema(conn: AsyncConnection) -> None:
-    """幂等补齐通知模块关键字段和邮件字典，失败时向启动入口抛出异常。
+    """幂等补齐通知模块字段和邮件字典，并停用孤立的通知绑定。
 
     Args:
         conn: 数据库初始化入口提供的异步连接。
@@ -129,7 +132,23 @@ async def ensure_notification_schema(conn: AsyncConnection) -> None:
             raise RuntimeError(f"通知模块关键索引缺失：{table_name}.{index_name}")
 
     await ensure_monitor_notification_schema(conn)
-    logger.info("通知模块数据库结构自检完成，历史数据保持不变")
+    await _disable_orphaned_notification_bindings(conn)
+    logger.info("通知模块数据库自检完成")
+
+
+async def _disable_orphaned_notification_bindings(conn: AsyncConnection) -> None:
+    # 账号标识可以在删除后复用，只有主键和归属一致才代表原账号仍然存在。
+    account_exists = select(XYAccount.id).where(
+        XYAccount.id == MessageNotification.account_pk,
+        XYAccount.owner_id == MessageNotification.owner_id,
+    ).exists()
+    result = await conn.execute(
+        update(MessageNotification)
+        .where(not_deleted(MessageNotification), ~account_exists)
+        .values(enabled=False, is_deleted=True)
+    )
+    if result.rowcount > 0:
+        logger.info("已停用 {} 条失去所属账号的消息通知绑定", result.rowcount)
 
 
 async def ensure_monitor_notification_schema(conn: AsyncConnection) -> None:

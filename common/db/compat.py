@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from common.db.session import async_session_maker
 from common.core.config import get_settings
+from common.models.message_notification import MessageNotification
+from common.models.notification_channel import NotificationChannel
 from common.models.xy_account import XYAccount
 from common.models.risk_control_log import XYRiskControlLog
 from common.models.account_login_log import XYAccountLoginLog
@@ -57,6 +59,27 @@ def _get_thread_local_session_maker():
         _thread_local.engine = engine
         _thread_local.session_maker = async_sessionmaker(engine, expire_on_commit=False)
     return _thread_local.session_maker
+
+
+def _select_account_notification_channels():
+    """按账号主键和归属查找仍可使用的通知绑定和渠道。"""
+    return (
+        select(MessageNotification, NotificationChannel, XYAccount.account_id)
+        .join(
+            XYAccount,
+            and_(
+                XYAccount.id == MessageNotification.account_pk,
+                XYAccount.owner_id == MessageNotification.owner_id,
+            ),
+        )
+        .join(NotificationChannel, NotificationChannel.id == MessageNotification.channel_id)
+        .where(
+            not_deleted(MessageNotification),
+            NotificationChannel.owner_id == MessageNotification.owner_id,
+            NotificationChannel.enabled == True,
+            not_deleted(NotificationChannel),
+        )
+    )
 
 
 class DBManagerCompat:
@@ -989,24 +1012,12 @@ class DBManagerCompat:
         Returns:
             通知配置字典或None
         """
-        from common.models.notification_channel import NotificationChannel
-        from common.models.message_notification import MessageNotification
-        
         async def _query(session_maker):
             async with session_maker() as session:
                 # 获取账号的第一个启用的通知配置
-                stmt = select(
-                    MessageNotification, NotificationChannel
-                ).join(
-                    NotificationChannel,
-                    MessageNotification.channel_id == NotificationChannel.id
-                ).where(
-                    MessageNotification.account_identifier == cookie_id,
+                stmt = _select_account_notification_channels().where(
+                    XYAccount.account_id == cookie_id,
                     MessageNotification.enabled == True,
-                    not_deleted(MessageNotification),
-                    MessageNotification.owner_id == NotificationChannel.owner_id,
-                    NotificationChannel.enabled == True,
-                    not_deleted(NotificationChannel),
                 ).limit(1)
                 
                 result = await session.execute(stmt)
@@ -1015,7 +1026,7 @@ class DBManagerCompat:
                 if not row:
                     return None
                 
-                notification, channel = row
+                notification, channel, _ = row
                 return {
                     'id': notification.id,
                     'channel_id': channel.id,
@@ -1094,22 +1105,10 @@ class DBManagerCompat:
         Returns:
             通知配置列表
         """
-        from common.models.notification_channel import NotificationChannel
-        from common.models.message_notification import MessageNotification
-        
         async def _query(session_maker):
             async with session_maker() as session:
-                stmt = select(
-                    MessageNotification, NotificationChannel
-                ).join(
-                    NotificationChannel,
-                    MessageNotification.channel_id == NotificationChannel.id
-                ).where(
-                    MessageNotification.account_identifier == cookie_id,
-                    not_deleted(MessageNotification),
-                    MessageNotification.owner_id == NotificationChannel.owner_id,
-                    NotificationChannel.enabled == True,
-                    not_deleted(NotificationChannel),
+                stmt = _select_account_notification_channels().where(
+                    XYAccount.account_id == cookie_id,
                 ).order_by(
                     MessageNotification.channel_id,
                     MessageNotification.enabled.desc(),
@@ -1121,7 +1120,7 @@ class DBManagerCompat:
                 
                 notifications = []
                 seen_binding_keys = set()
-                for notification, channel in rows:
+                for notification, channel, _ in rows:
                     binding_key = (notification.owner_id, notification.account_pk, channel.id)
                     if notify_type and not notification.enabled:
                         continue
@@ -1222,23 +1221,10 @@ class DBManagerCompat:
         Returns:
             按cookie_id分组的通知配置字典
         """
-        from common.models.notification_channel import NotificationChannel
-        from common.models.message_notification import MessageNotification
-        
         async def _query(session_maker):
             async with session_maker() as session:
-                stmt = select(
-                    MessageNotification, NotificationChannel
-                ).join(
-                    NotificationChannel,
-                    MessageNotification.channel_id == NotificationChannel.id
-                ).where(
-                    not_deleted(MessageNotification),
-                    MessageNotification.owner_id == NotificationChannel.owner_id,
-                    NotificationChannel.enabled == True,
-                    not_deleted(NotificationChannel),
-                ).order_by(
-                    MessageNotification.account_identifier,
+                stmt = _select_account_notification_channels().order_by(
+                    XYAccount.account_id,
                     MessageNotification.channel_id,
                     MessageNotification.enabled.desc(),
                     MessageNotification.id.desc(),
@@ -1248,8 +1234,7 @@ class DBManagerCompat:
                 rows = result.all()
                 
                 notifications_dict = {}
-                for notification, channel in rows:
-                    cookie_id = notification.account_identifier
+                for notification, channel, cookie_id in rows:
                     if cookie_id not in notifications_dict:
                         notifications_dict[cookie_id] = []
                     

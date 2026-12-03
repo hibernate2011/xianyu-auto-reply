@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.db.query_conditions import not_deleted
+from common.models.message_notification import MessageNotification
 from common.services.account_limit_service import AccountLimitService
 from common.models.xy_account import XYAccount
 from common.models.user import User
@@ -434,6 +436,17 @@ class AccountService:
 
     async def delete_account(self, account: XYAccount) -> None:
         await self.session.delete(account)
+        # 先锁定并删除账号行，和新增通知绑定的账号行锁串行化。
+        await self.session.flush()
+        await self.session.execute(
+            update(MessageNotification)
+            .where(
+                MessageNotification.account_pk == account.id,
+                MessageNotification.owner_id == account.owner_id,
+                not_deleted(MessageNotification),
+            )
+            .values(enabled=False, is_deleted=True)
+        )
         await self.session.commit()
 
     async def get_account_by_unb(self, owner_id: int, unb: str) -> XYAccount | None:

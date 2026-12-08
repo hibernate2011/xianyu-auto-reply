@@ -2938,7 +2938,16 @@ async def _standalone_password_login(account_id: str, trigger_reason: str) -> di
                 "message": "账号不存在",
                 "data": {"account_id": account_id}
             }
-        
+
+        if account_info["status"] != "active":
+            logger.info(f"【内部API】账号 {account_id} 已禁用，跳过自动续期")
+            return {
+                "success": False,
+                "code": 409,
+                "message": "账号已禁用，跳过自动续期",
+                "data": {"account_id": account_id},
+            }
+
         login_username = (account_info.get('username') or '') or None
 
         # ====== 优先尝试接口续期（轻量级，无需浏览器和密码） ======
@@ -2953,10 +2962,19 @@ async def _standalone_password_login(account_id: str, trigger_reason: str) -> di
 
                 # 不管续期是否成功，有Cookie更新就先写库
                 if renew_result.updated_cookie_names:
-                    db_manager.update_cookie_account_info(
+                    cookie_saved = await asyncio.to_thread(
+                        db_manager.update_cookie_account_info,
                         account_id,
-                        cookie_value=renew_result.new_cookies_str
+                        cookie_value=renew_result.new_cookies_str,
                     )
+                    if not cookie_saved:
+                        _record_login_log("failed", "cookie_update_failed", "续期Cookie写回数据库失败")
+                        return {
+                            "success": False,
+                            "code": 500,
+                            "message": "续期Cookie写回数据库失败",
+                            "data": {"account_id": account_id},
+                        }
                     logger.info(
                         f"【内部API】账号 {account_id} 接口返回Cookie已更新 "
                         f"{len(renew_result.updated_cookie_names)} 个字段"
@@ -2996,20 +3014,29 @@ async def _standalone_password_login(account_id: str, trigger_reason: str) -> di
         show_browser = account_info.get('show_browser', False)
         
         if not username or not password:
-            err_msg = f"{_api_renew_fail_msg}，且未配置用户名或密码，账号已自动禁用"
-            logger.warning(f"【内部API】账号 {account_id} 未配置用户名或密码")
-            # 自动禁用账号
-            try:
-                db_manager.disable_account(account_id, reason=f"{trigger_reason}且未配置密码，自动禁用")
-                logger.warning(f"【内部API】账号 {account_id} 已自动禁用")
-            except Exception as disable_e:
-                logger.error(f"【内部API】自动禁用账号失败: {disable_e}")
-            
+            # 自动续期失败无法确认登录态失效，将库中更新的 Cookie 交给 WebSocket 验证。
+            latest_account = await asyncio.to_thread(db_manager.get_cookie_details, account_id)
+            if latest_account and latest_account["status"] == "active":
+                updated_cookie = latest_account.get("cookie_value")
+                if updated_cookie and updated_cookie != cookies_str:
+                    result = await start_account(
+                        account_id,
+                        StartAccountRequest(cookie_value=updated_cookie, user_id=latest_account["user_id"]),
+                    )
+                    _record_login_log(
+                        "no_credentials",
+                        "cookie_updated" if result.get("success") else "websocket_start_failed",
+                        result.get("message"),
+                    )
+                    return result
+
+            err_msg = "未配置用户名或密码，无法进行密码登录"
+            logger.warning(f"【内部API】账号 {account_id} {err_msg}")
             _record_login_log("no_credentials", "no_credentials", err_msg)
             return {
                 "success": False,
                 "code": 400,
-                "message": "未配置用户名或密码，账号已自动禁用",
+                "message": err_msg,
                 "data": {"account_id": account_id, "reason": "no_credentials"}
             }
         

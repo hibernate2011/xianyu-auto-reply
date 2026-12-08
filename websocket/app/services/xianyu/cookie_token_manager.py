@@ -23,6 +23,7 @@ from common.db.session import async_session_maker
 from common.models.system_setting import SystemSetting
 from common.models.token_cache import TokenCache
 from common.services.im_token_api import (
+    ImTokenApiResult,
     extract_im_access_token,
     is_session_expired_token_result,
     request_im_token_with_fallback,
@@ -1102,6 +1103,33 @@ class CookieTokenManager:
             )
             return None
 
+    async def _request_token_with_current_cookies(self) -> ImTokenApiResult:
+        token_api_mode = await load_token_api_mode(self.cookie_id)
+        logger.info(
+            f"【{self.cookie_id}】发起Token刷新API请求，"
+            f"使用{get_token_api_mode_label(token_api_mode)}"
+        )
+        result = await request_im_token_with_fallback(
+            self.cookies_str, self.device_id, api_mode=token_api_mode, log_tag=self.cookie_id
+        )
+        if result.device_id and result.device_id != self.device_id:
+            self.device_id = result.device_id
+            logger.info(f"【{self.cookie_id}】已更新远程接口返回的Device ID")
+        logger.info(
+            f"【{self.cookie_id}】Token刷新API响应: "
+            f"状态码={result.status_code}, 耗时={result.duration_seconds:.2f}秒"
+        )
+        logger.info(f"【{self.cookie_id}】Token刷新响应: {json.dumps(result.response_json, ensure_ascii=False)[:500]}")
+
+        if result.response_cookies:
+            self.cookies.update(result.response_cookies)
+            self.cookies_str = '; '.join([f"{k}={v}" for k, v in self.cookies.items()])
+            if await self.update_config_cookies():
+                logger.warning("已更新Cookie到数据库")
+            else:
+                logger.error(f"【{self.cookie_id}】Token接口下发的Cookie写回数据库失败")
+        return result
+
     async def _refresh_token_with_lock(
         self,
         captcha_retry_count: int = 0,
@@ -1243,41 +1271,62 @@ class CookieTokenManager:
                 except Exception as reload_e:
                     logger.warning(f"【{self.cookie_id}】从数据库重新加载cookie失败，继续使用当前cookie: {self._safe_str(reload_e)}")
 
-            # Token获取方式每次实时查库，确保系统设置修改后无需重启即可生效
-            token_api_mode = await load_token_api_mode(self.cookie_id)
-            logger.info(
-                f"【{self.cookie_id}】发起Token刷新API请求，"
-                f"使用{get_token_api_mode_label(token_api_mode)}"
-            )
-            api_result = await request_im_token_with_fallback(
-                self.cookies_str,
-                self.device_id,
-                api_mode=token_api_mode,
-                log_tag=self.cookie_id,
-            )
-            if api_result.device_id and api_result.device_id != self.device_id:
-                self.device_id = api_result.device_id
-                logger.info(f"【{self.cookie_id}】已更新远程接口返回的Device ID")
-            logger.info(
-                f"【{self.cookie_id}】Token刷新API响应: "
-                f"状态码={api_result.status_code}, 耗时={api_result.duration_seconds:.2f}秒"
-            )
-            res_json = api_result.response_json
-            logger.info(f"【{self.cookie_id}】Token刷新响应: {json.dumps(res_json, ensure_ascii=False)[:500]}")
+            api_result = await self._request_token_with_current_cookies()
+            new_token = extract_im_access_token(api_result.response_json)
 
-            # 检查并更新Cookie
-            new_cookies = api_result.response_cookies
-            if new_cookies:
-                self.cookies.update(new_cookies)
-                self.cookies_str = '; '.join([f"{k}={v}" for k, v in self.cookies.items()])
-                if await self.update_config_cookies():
-                    logger.warning("已更新Cookie到数据库")
+            # Session过期先于滑块判断：Cookie 已失效时滑块验证结果同样无效，
+            # 过滑块纯属白跑（占用并发槽位、失败后还会清缓存发通知），
+            # 必须直接走密码登录续期。（仅Session过期触发密码登录，令牌过期不触发）
+            if not new_token and is_session_expired_token_result(api_result):
+                refresh_result = await self.try_password_login_refresh(
+                    "Session过期", notify_missing_credentials=False
+                )
+
+                if refresh_result == "no_credentials":
+                    # 长登录续期失败时，当前 Cookie 仍可能可用。直接请求 Token 复验一次。
+                    logger.info(f"【{self.cookie_id}】未配置账号密码，使用续期后的Cookie复验登录态")
+                    api_result = await self._request_token_with_current_cookies()
+                    new_token = extract_im_access_token(api_result.response_json)
+                    if not new_token and is_session_expired_token_result(api_result):
+                        from common.db.compat import db_manager
+
+                        self.current_token = None
+                        self.last_token_refresh_status = "failed_session_expired"
+                        disabled = await asyncio.to_thread(
+                            db_manager.disable_account,
+                            self.cookie_id,
+                            reason="账号已掉线且未配置账号密码，自动禁用",
+                            expected_cookie=self.cookies_str,
+                        )
+                        if disabled:
+                            notification_sent = True
+                            await self.send_token_refresh_notification(
+                                "Cookie续期后复验确认Session已过期，且未配置用户名或密码",
+                                "no_credentials",
+                            )
+                        return None
+                elif refresh_result is True:
+                    # 刷新成功，清除旧缓存并重新获取token
+                    await self._delete_cached_token()
+                    return await self._refresh_token_with_lock(captcha_retry_count + 1)
+                elif refresh_result == "skipped_cooldown":
+                    # 密码登录冷却期内跳过：包括「上次登录冷却 300 秒内」与「账密错误
+                    # 冷却 5 小时内」两种确定性可恢复状态。账号本身一切正常，只是
+                    # 当下不能立即用密码登录刷新 cookie，应等待冷却结束 / 用户修正
+                    # 账密。标记为 skipped_cooldown（main 循环 non_counted_statuses
+                    # 已包含此状态，不计入 _token_fetch_failures，避免被自动禁用）。
+                    self.last_token_refresh_status = "skipped_cooldown"
+                    self.current_token = None
+                    await self._delete_cached_token()
+                    return None
+
                 else:
-                    logger.error(
-                        f"【{self.cookie_id}】Token接口下发的Cookie写回数据库失败"
-                    )
+                    notification_sent = True
+                    self.last_token_refresh_status = "failed_session_expired"
+                    self.current_token = None
+                    await self._delete_cached_token()
+                    return None
 
-            new_token = extract_im_access_token(res_json)
             if new_token:
                 self.current_token = new_token
                 self.parent._using_expired_startup_token = False
@@ -1296,48 +1345,7 @@ class CookieTokenManager:
                     )
                 return new_token
 
-            # Session过期先于滑块判断：Cookie 已失效时滑块验证结果同样无效，
-            # 过滑块纯属白跑（占用并发槽位、失败后还会清缓存发通知），
-            # 必须直接走密码登录续期。（仅Session过期触发密码登录，令牌过期不触发）
-            if is_session_expired_token_result(api_result):
-                refresh_result = await self.try_password_login_refresh("Session过期")
-
-                if refresh_result == "no_credentials":
-                    # 未配置密码，禁用账号
-                    logger.warning(f"【{self.cookie_id}】Session过期且未配置密码，立即禁用账号")
-
-                    # 自动禁用账号
-                    try:
-                        from common.db.compat import db_manager
-                        db_manager.disable_account(self.cookie_id, reason="账号已掉线且未配置账号密码，自动禁用")
-                        logger.warning(f"【{self.cookie_id}】账号已自动禁用")
-                    except Exception as disable_e:
-                        logger.error(f"【{self.cookie_id}】自动禁用账号失败: {self._safe_str(disable_e)}")
-
-                    notification_sent = True
-                    return None
-                if refresh_result is True:
-                    # 刷新成功，清除旧缓存并重新获取token
-                    await self._delete_cached_token()
-                    return await self._refresh_token_with_lock(captcha_retry_count + 1)
-                if refresh_result == "skipped_cooldown":
-                    # 密码登录冷却期内跳过：包括「上次登录冷却 300 秒内」与「账密错误
-                    # 冷却 5 小时内」两种确定性可恢复状态。账号本身一切正常，只是
-                    # 当下不能立即用密码登录刷新 cookie，应等待冷却结束 / 用户修正
-                    # 账密。标记为 skipped_cooldown（main 循环 non_counted_statuses
-                    # 已包含此状态，不计入 _token_fetch_failures，避免被自动禁用）。
-                    self.last_token_refresh_status = "skipped_cooldown"
-                    self.current_token = None
-                    await self._delete_cached_token()
-                    return None
-
-                # 刷新失败（密码登录真实失败：账号信息缺失等）
-                notification_sent = True
-                self.last_token_refresh_status = "failed_session_expired"
-                self.current_token = None
-                await self._delete_cached_token()
-                return None
-
+            res_json = api_result.response_json
             # 检查是否需要滑块验证
             if self.need_captcha_verification(res_json):
                 if local_slider_disabled:
@@ -1470,7 +1478,12 @@ class CookieTokenManager:
 
     # ==================== 密码登录刷新 ====================
 
-    async def try_password_login_refresh(self, trigger_reason: str = "令牌/Session过期"):
+    async def try_password_login_refresh(
+        self,
+        trigger_reason: str = "令牌/Session过期",
+        *,
+        notify_missing_credentials: bool = True,
+    ):
         """尝试通过密码登录刷新Cookie并重启实例
 
         每次调用都会写入一条账号登录日志（xy_account_login_logs），便于在
@@ -1636,12 +1649,13 @@ class CookieTokenManager:
             show_browser = account_info.get('show_browser', False)
             
             if not username or not password:
-                err_msg = "未配置用户名或密码，无法自动刷新Cookie"
+                err_msg = "未配置用户名或密码，无法进行密码登录"
                 logger.warning(f"【{self.cookie_id}】{err_msg}")
-                await self.send_token_refresh_notification(
-                    f"检测到{trigger_reason}，但未配置用户名或密码，无法自动刷新Cookie",
-                    "no_credentials"
-                )
+                if notify_missing_credentials:
+                    await self.send_token_refresh_notification(
+                        f"检测到{trigger_reason}，但未配置用户名或密码，无法自动刷新Cookie",
+                        "no_credentials"
+                    )
                 _record_login_log("no_credentials", "no_credentials", err_msg)
                 return "no_credentials"  # 返回特殊值表示未配置密码，不触发重启
             

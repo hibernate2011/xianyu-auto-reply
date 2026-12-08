@@ -432,7 +432,8 @@ class CookieRenewBrowserService:
 
             # 构建持久化上下文启动参数
             launch_kwargs: dict[str, Any] = {
-                "headless": False,
+                # 自动续期只检查现有登录态，无需在桌面显示登录页。
+                "headless": True,
                 "args": self.BROWSER_ARGS,
                 "viewport": {"width": 1280, "height": 720},
                 "user_agent": (
@@ -443,10 +444,6 @@ class CookieRenewBrowserService:
                 "locale": "zh-CN",
                 "timezone_id": "Asia/Shanghai",
             }
-            # Docker环境下强制无头模式（容器内无显示器）
-            if os.environ.get("BROWSER_HEADLESS", "").lower() == "true":
-                launch_kwargs["headless"] = True
-
             chromium_path = get_chromium_executable_path()
             if chromium_path:
                 launch_kwargs["executable_path"] = chromium_path

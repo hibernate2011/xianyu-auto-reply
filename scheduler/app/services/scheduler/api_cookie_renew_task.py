@@ -301,22 +301,22 @@ class ApiCookieRenewTaskService:
         # 续期失败：判断是否需要密码登录
         truncated_response = self._truncate_response(renew_result.response_text)
         if renew_result.need_password_login:
-            # 接口续期和浏览器续期都失败，触发后台密码登录
-            logger.warning(
-                f"【{self.task_name}】账号 {account_id} 接口续期和浏览器续期均失败，"
-                f"触发后台密码登录。详情: {renew_result.step_details}"
-            )
-            try:
-                from common.utils.cookie_refresh import (
-                    mark_account_session_expired,
-                    trigger_password_login_async,
+            if account.username and account.login_password:
+                logger.warning(
+                    f"【{self.task_name}】账号 {account_id} 续期失败，"
+                    f"触发后台密码登录。详情: {renew_result.step_details}"
                 )
-                mark_account_session_expired(account_id)
-                trigger_password_login_async(account_id)
-            except Exception as pwd_exc:
-                logger.error(
-                    f"【{self.task_name}】账号 {account_id} 触发密码登录异常: {pwd_exc}"
-                )
+                try:
+                    from common.utils.cookie_refresh import (
+                        mark_account_session_expired,
+                        trigger_password_login_async,
+                    )
+                    mark_account_session_expired(account_id)
+                    trigger_password_login_async(account_id)
+                except Exception as pwd_exc:
+                    logger.error(
+                        f"【{self.task_name}】账号 {account_id} 触发密码登录异常: {pwd_exc}"
+                    )
 
             return ApiCookieRenewResult(
                 status="need_password_login",

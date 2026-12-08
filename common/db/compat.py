@@ -215,6 +215,7 @@ class DBManagerCompat:
                     'cookie_id': account.account_id,
                     'cookie_value': account.cookie,
                     'user_id': account.owner_id,
+                    'status': account.status,
                     'auto_confirm': account.auto_confirm,
                     'remark': account.remark,
                     'display_name': display_name or account.remark,
@@ -414,12 +415,13 @@ class DBManagerCompat:
                 return result.rowcount > 0
         return self._run_async(_update)
     
-    def disable_account(self, cookie_id: str, reason: str = "") -> bool:
+    def disable_account(self, cookie_id: str, reason: str = "", *, expected_cookie: str | None = None) -> bool:
         """禁用账号
         
         Args:
             cookie_id: 账号ID
             reason: 禁用原因
+            expected_cookie: 提供时，仅禁用仍启用且 Cookie 未被替换的账号
             
         Returns:
             是否成功
@@ -430,10 +432,10 @@ class DBManagerCompat:
                 values = {'status': 'disabled'}
                 if reason:
                     values['disable_reason'] = reason
-                stmt = update(XYAccount).where(
-                    XYAccount.account_id == cookie_id
-                ).values(**values)
-                result = await session.execute(stmt)
+                stmt = update(XYAccount).where(XYAccount.account_id == cookie_id)
+                if expected_cookie is not None:
+                    stmt = stmt.where(XYAccount.status == "active", XYAccount.cookie == expected_cookie)
+                result = await session.execute(stmt.values(**values))
                 await session.commit()
                 
                 if result.rowcount > 0:

@@ -14,12 +14,23 @@
 """
 from __future__ import annotations
 
+import asyncio
+import time
+from collections import OrderedDict
+from copy import deepcopy
 from typing import Any, Dict, Optional
+from weakref import WeakValueDictionary
 
+from common.services.xianyu_mtop import MONITOR_DETAIL_API as DETAIL_API
 from common.services.xianyu_mtop import mtop_call
 
-DETAIL_API = "mtop.taobao.idle.pc.detail"
 DETAIL_VERSION = "1.0"
+_DETAIL_CACHE_TTL_SECONDS = 300.0
+_DETAIL_CACHE_MAX_ENTRIES = 512
+_DetailCacheKey = tuple[int, str]
+
+_detail_cache: OrderedDict[_DetailCacheKey, tuple[float, Dict[str, Any]]] = OrderedDict()
+_detail_locks: WeakValueDictionary[_DetailCacheKey, asyncio.Lock] = WeakValueDictionary()
 
 
 class XianyuItemDetailClient:
@@ -31,8 +42,10 @@ class XianyuItemDetailClient:
         self.owner_id = owner_id
         self.proxy = proxy
 
-    async def get_detail(self, item_id: str) -> Dict[str, Any]:
+    async def get_detail(self, item_id: str, *, cache_owner_id: Optional[int] = None) -> Dict[str, Any]:
         """调用商品详情接口。
+
+        cache_owner_id 是监控数据的归属用户，可能与采集账号归属不同。
 
         Returns:
             {
@@ -45,8 +58,31 @@ class XianyuItemDetailClient:
               error: str,
             }
         """
+        item_id = str(item_id)
+        if cache_owner_id is None:
+            return await self._fetch_detail(item_id)
+
+        key = (cache_owner_id, item_id)
+        # 同一归属用户和商品的并发查询共享成功结果。
+        async with _detail_locks.setdefault(key, asyncio.Lock()):
+            cached = _detail_cache.get(key)
+            if cached is not None:
+                expires_at, result = cached
+                if expires_at > time.monotonic():
+                    _detail_cache.move_to_end(key)
+                    return deepcopy(result)
+                del _detail_cache[key]
+
+            result = await self._fetch_detail(item_id)
+            if result.get("success") and result.get("detail"):
+                _detail_cache[key] = (time.monotonic() + _DETAIL_CACHE_TTL_SECONDS, deepcopy(result))
+                if len(_detail_cache) > _DETAIL_CACHE_MAX_ENTRIES:
+                    _detail_cache.popitem(last=False)
+            return result
+
+    async def _fetch_detail(self, item_id: str) -> Dict[str, Any]:
         result = await mtop_call(
-            self.cookie_id, self.cookies_str, DETAIL_API, DETAIL_VERSION, {"itemId": str(item_id)},
+            self.cookie_id, self.cookies_str, DETAIL_API, DETAIL_VERSION, {"itemId": item_id},
             owner_id=self.owner_id,
             extra_params={"spm_cnt": "a21ybx.item.0.0"},
             proxy=self.proxy,

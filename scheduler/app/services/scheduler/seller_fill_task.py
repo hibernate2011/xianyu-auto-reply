@@ -129,6 +129,7 @@ class SellerFillTaskService:
                     rr_start=task_rr.get(task_id, 0),
                     disabled_accounts=disabled_accounts,
                     proxy=task_proxy_cache.get(task_id),
+                    cache_owner_id=item_owner_id,
                 )
                 # 轮换指针前移
                 task_rr[task_id] = task_rr.get(task_id, 0) + 1
@@ -264,6 +265,8 @@ class SellerFillTaskService:
         rr_start: int,
         disabled_accounts: set[str],
         proxy: Optional[str] = None,
+        *,
+        cache_owner_id: Optional[int],
     ) -> str:
         """补全单个商品的卖家ID与详情。
 
@@ -277,7 +280,7 @@ class SellerFillTaskService:
                 continue
             tried += 1
             client = XianyuItemDetailClient(acc.account_id, acc.cookie, owner_id=acc.owner_id, proxy=proxy)
-            result = await client.get_detail(item_id)
+            result = await client.get_detail(item_id, cache_owner_id=cache_owner_id)
             # 令牌可能已刷新：回写内存账号Cookie，供同账号后续商品复用
             acc.cookie = client.cookies_str
 

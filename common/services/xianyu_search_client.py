@@ -18,9 +18,9 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from common.services.xianyu_mtop import MONITOR_SEARCH_API as SEARCH_API
 from common.services.xianyu_mtop import mtop_call
 
-SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
 SEARCH_VERSION = "1.0"
 DIRECT_MUNICIPALITIES = {"北京", "天津", "上海", "重庆"}
 

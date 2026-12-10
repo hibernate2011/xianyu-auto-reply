@@ -614,7 +614,9 @@ class ListingMonitorTaskService:
 
         matched: List[dict] = []
         for item in cheap_matches:
-            detail = await self._get_item_detail(str(item["item_id"]), accounts, proxy)
+            detail = await self._get_item_detail(
+                str(item["item_id"]), accounts, proxy, cache_owner_id=task.owner_id
+            )
             if detail is None:
                 continue
             enriched = enrich_from_detail(item, detail)
@@ -628,7 +630,7 @@ class ListingMonitorTaskService:
         return matched
 
     async def _get_item_detail(
-        self, item_id: str, accounts: List[XYAccount], proxy: Optional[str]
+        self, item_id: str, accounts: List[XYAccount], proxy: Optional[str], *, cache_owner_id: Optional[int]
     ) -> Optional[dict]:
         for account in accounts:
             client = XianyuItemDetailClient(
@@ -637,7 +639,7 @@ class ListingMonitorTaskService:
                 owner_id=account.owner_id,
                 proxy=proxy,
             )
-            result = await client.get_detail(item_id)
+            result = await client.get_detail(item_id, cache_owner_id=cache_owner_id)
             account.cookie = client.cookies_str
             if result.get("success"):
                 return result.get("detail") or {}
@@ -914,7 +916,7 @@ class ListingMonitorTaskService:
                 for item_id, item in candidates.items():
                     if item.get("detail") or listing_description(item):
                         continue
-                    detail = await self._get_item_detail(item_id, accounts, proxy)
+                    detail = await self._get_item_detail(item_id, accounts, proxy, cache_owner_id=task.owner_id)
                     if detail:
                         candidates[item_id] = {**item, "detail": detail}
                     await asyncio.sleep(0.15)

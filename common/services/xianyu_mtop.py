@@ -19,6 +19,9 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 import aiohttp
@@ -61,6 +64,39 @@ VALIDATE_MARKERS = (
 
 # 单次调用内最大尝试次数（令牌刷新/网络异常重试）
 _MAX_ATTEMPTS = 3
+
+MONITOR_SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
+MONITOR_DETAIL_API = "mtop.taobao.idle.pc.detail"
+_MONITOR_READ_APIS = {MONITOR_SEARCH_API, MONITOR_DETAIL_API}
+_MONITOR_REQUEST_INTERVAL_SECONDS = 3.0
+
+
+@dataclass
+class _MonitorRequestState:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    next_request_at: float = 0.0
+
+
+_monitor_request_states: dict[str, _MonitorRequestState] = {}
+
+
+@asynccontextmanager
+async def _monitor_request_slot(account_id: str, api: str) -> AsyncIterator[None]:
+    if api not in _MONITOR_READ_APIS:
+        yield
+        return
+
+    state = _monitor_request_states.get(account_id)
+    if state is None:
+        state = _monitor_request_states[account_id] = _MonitorRequestState()
+
+    # 搜索、详情及其重试都经过同一账号的队列。
+    async with state.lock:
+        delay = state.next_request_at - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        state.next_request_at = time.monotonic() + _MONITOR_REQUEST_INTERVAL_SECONDS
+        yield
 
 
 def extract_punish_url(res_json: Optional[Dict[str, Any]]) -> str:
@@ -172,76 +208,77 @@ async def mtop_call(
                 "error": f"Cookie解析失败: {exc}", "cookies_str": current_cookies,
             }
 
-        token = cookies.get("_m_h5_tk", "").split("_")[0] if cookies.get("_m_h5_tk") else ""
-        # mtop 抓包使用当前毫秒时间戳参与签名，不能先截断到秒。
-        t = str(int(time.time() * 1000))
-        data_val = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
-        sign = generate_sign(t, token, data_val, app_key=app_key)
+        async with _monitor_request_slot(account_id, api):
+            token = cookies.get("_m_h5_tk", "").split("_")[0] if cookies.get("_m_h5_tk") else ""
+            # mtop 抓包使用当前毫秒时间戳参与签名，不能先截断到秒。
+            t = str(int(time.time() * 1000))
+            data_val = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+            sign = generate_sign(t, token, data_val, app_key=app_key)
 
-        params = {
-            "jsv": "2.7.2",
-            "appKey": app_key,
-            "t": t,
-            "sign": sign,
-            "v": version,
-            "type": "originaljson",
-            "accountSite": "xianyu",
-            "dataType": "json",
-            "timeout": "20000",
-            "api": api,
-            "sessionOption": "AutoLoginOnly",
-            "spm_cnt": "a21ybx.item.0.0",
-        }
-        if extra_params:
-            params.update(extra_params)
+            params = {
+                "jsv": "2.7.2",
+                "appKey": app_key,
+                "t": t,
+                "sign": sign,
+                "v": version,
+                "type": "originaljson",
+                "accountSite": "xianyu",
+                "dataType": "json",
+                "timeout": "20000",
+                "api": api,
+                "sessionOption": "AutoLoginOnly",
+                "spm_cnt": "a21ybx.item.0.0",
+            }
+            if extra_params:
+                params.update(extra_params)
 
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Origin": origin,
-            "Referer": referer,
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ),
-            "Cookie": current_cookies,
-        }
-        if extra_headers:
-            headers.update(extra_headers)
+            headers = {
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": origin,
+                "Referer": referer,
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                ),
+                "Cookie": current_cookies,
+            }
+            if extra_headers:
+                headers.update(extra_headers)
 
-        try:
-            timeout = aiohttp.ClientTimeout(total=30)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                # 代理为 HTTP 代理（来自代理API的 http://host:port），aiohttp 原生支持，无需额外依赖
-                method = request_method.upper()
-                if method == "GET":
-                    request = session.get(
-                        url,
-                        params={**params, form_field: data_val},
-                        headers=headers,
-                        proxy=proxy or None,
-                    )
-                elif method == "POST":
-                    request = session.post(
-                        url,
-                        params=params,
-                        data={form_field: data_val},
-                        headers=headers,
-                        proxy=proxy or None,
-                    )
-                else:
-                    return {
-                        "success": False, "account_invalid": False, "res": None,
-                        "error": f"不支持的 mtop 请求方法: {request_method}", "cookies_str": current_cookies,
-                    }
-                async with request as resp:
-                    res_json = await resp.json(content_type=None)
-                    set_cookies = extract_cookies_from_response(resp)
-        except Exception as exc:  # noqa: BLE001
-            last_error = f"请求异常: {exc}"
-            logger.warning(f"【{account_id}】{api} {last_error}")
-            await asyncio.sleep(0.5)
-            continue
+            try:
+                timeout = aiohttp.ClientTimeout(total=30)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    # 代理为 HTTP 代理（来自代理API的 http://host:port），aiohttp 原生支持，无需额外依赖
+                    method = request_method.upper()
+                    if method == "GET":
+                        request = session.get(
+                            url,
+                            params={**params, form_field: data_val},
+                            headers=headers,
+                            proxy=proxy or None,
+                        )
+                    elif method == "POST":
+                        request = session.post(
+                            url,
+                            params=params,
+                            data={form_field: data_val},
+                            headers=headers,
+                            proxy=proxy or None,
+                        )
+                    else:
+                        return {
+                            "success": False, "account_invalid": False, "res": None,
+                            "error": f"不支持的 mtop 请求方法: {request_method}", "cookies_str": current_cookies,
+                        }
+                    async with request as resp:
+                        res_json = await resp.json(content_type=None)
+                        set_cookies = extract_cookies_from_response(resp)
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"请求异常: {exc}"
+                logger.warning(f"【{account_id}】{api} {last_error}")
+                await asyncio.sleep(0.5)
+                continue
 
         ret = res_json.get("ret") or [""]
         ret_msg = ret[0] if ret else ""

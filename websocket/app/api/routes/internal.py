@@ -9,6 +9,7 @@ WebSocket服务内部API路由
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -16,14 +17,23 @@ from sqlalchemy import select
 
 from common.db.session import async_session_maker
 from common.services.card_access import CardAccessError
+from common.services.card_api import CardApiConfigurationError, CardApiError, parse_card_api_config
 from common.services.agent_delivery_settlement import settle_consumed_delivery
 from common.services.card_consumption_errors import CardConsumptionConfigurationError
 from common.services.order_service import OrderService
 from app.services.xianyu.internal_card_delivery import (
-    configuration_failure_response,
+    consume_authorized_dock_data,
+    delivery_failure_response,
     delivery_card_mode,
     load_authorized_delivery_card,
+    record_no_logistics_confirmation,
     recorded_delivery_response,
+)
+from app.services.xianyu.order_dock_delivery import (
+    DeliveryCardBinding,
+    DockDeliveryBlocked,
+    get_order_dock_delivery_error,
+    require_order_dock_delivery,
 )
 
 from common.services.account_cookie_service import merge_account_cookie_fields
@@ -36,7 +46,7 @@ from common.services.captcha.slider_mode import (
 from common.services.captcha.weighted_runner import real_mouse_weighted_runner
 from common.services.im_token_api import (
     extract_im_access_token,
-    request_im_token_with_fallback,
+    request_configured_im_token,
 )
 from common.services.risk_control_log_query_service import (
     check_account_processing_risk_control_log,
@@ -48,7 +58,7 @@ from common.services.token_renewal_cache_service import (
     upsert_token_cache,
     write_renewed_token_cache,
 )
-from common.services.token_api_mode import load_token_api_mode
+from common.services.token_api_mode import TokenApiConfig, load_token_api_config
 from common.utils.xianyu_utils import trans_cookies
 from app.api.deps import require_internal_auth
 from app.utils.captcha_engine import normalize_captcha_engine
@@ -140,6 +150,7 @@ class SolveCaptchaRequest(BaseModel):
     token_user_id: str = ""       # Token 缓存用户 ID
     persist_token_cache: bool = False # 是否由 WebSocket 端完成 Token 缓存写入
     token_cache_write_mode: str = "renewal" # renewal-条件续期 / upsert-基础缓存新增或更新
+    require_personal_token_config: bool = False # 上游已选定个人配置，不允许改用系统配置
 
 
 @router.post("/logs/retention")
@@ -563,13 +574,14 @@ async def solve_captcha(request: SolveCaptchaRequest):
             try:
                 token_request_cookies = merged_cookies_str
                 last_token_response: object = None
-                # Token接口方式实时查库，与 WebSocket 主流程保持一致
-                token_api_mode = await load_token_api_mode(raw_id)
+                config = token_config if token_config is not None else await load_token_api_config(
+                    raw_id, require_personal=request.require_personal_token_config
+                )
                 for token_attempt in range(2):
-                    token_result = await request_im_token_with_fallback(
+                    token_result = await request_configured_im_token(
                         token_request_cookies,
                         device_id,
-                        api_mode=token_api_mode,
+                        config=config,
                         log_tag=raw_id,
                     )
                     if token_result.device_id:
@@ -606,7 +618,7 @@ async def solve_captcha(request: SolveCaptchaRequest):
                         else last_token_response
                     )[:300]
                     return _token_cache_failure(
-                        (
+                        token_result.remote_failure_message or (
                             "滑块后重试Token接口仍未返回accessToken"
                             f"：{response_detail or '未返回错误说明'}"
                         )
@@ -664,6 +676,7 @@ async def solve_captcha(request: SolveCaptchaRequest):
         else:
             logger.error(f"【过滑块接口】account_id={safe_id} {message}")
 
+    token_config: TokenApiConfig | None = None
     try:
         from app.services.captcha.slider_stealth import run_slider_verification_with_fallback
 
@@ -682,6 +695,9 @@ async def solve_captcha(request: SolveCaptchaRequest):
             token_account_id = raw_id
             if not request.persist_token_cache and not request.account_row_id:
                 token_account_id = await resolve_external_captcha_token_account_id(raw_id, call_user)
+            token_config = await load_token_api_config(
+                token_account_id, require_personal=request.require_personal_token_config
+            )
             try:
                 _cookies_dict = trans_cookies(existing_cookies_str)
             except Exception:
@@ -695,6 +711,7 @@ async def solve_captcha(request: SolveCaptchaRequest):
                     _cookies_dict,
                     refetch_cookies_state[0],
                     device_id,
+                    config=token_config,
                 )
                 accumulated_cookies = dict(
                     refetched_token_result.get("new_cookies") or {}
@@ -1077,12 +1094,16 @@ async def send_message(account_id: str, request: SendMessageRequest):
 async def confirm_no_logistics(request: ConfirmNoLogisticsRequest):
     """无物流发货：在闲鱼确认发货但不发送任何卡券内容"""
     from app.services.xianyu.cookie_manager import get_manager
-    from common.db.session import async_session_maker
-    from common.services.order_service import OrderService
+    from common.db.compat import db_manager
 
     xianyu_live = get_manager().instances.get(request.account_id)
     if not xianyu_live:
         return {"success": False, "code": 404, "message": "账号未连接", "data": None}
+
+    order = db_manager.get_order_by_id(request.order_no, account_id=request.account_id)
+    if (not order or order.get('owner_id') != xianyu_live.user_id
+            or order.get('item_id') != request.item_id or order.get('buyer_id') != request.buyer_id):
+        return {"success": False, "code": 40003, "message": "订单与卖家账号、商品或买家不一致，无法发货", "data": None}
 
     if xianyu_live.is_only_send_card_enabled():
         return {
@@ -1115,7 +1136,7 @@ async def confirm_no_logistics(request: ConfirmNoLogisticsRequest):
             "data": None,
         }
 
-    if request.is_bargain:
+    if order.get('is_bargain'):
         result = await xianyu_live.auto_delivery_handler.auto_freeshipping(
             request.order_no, request.item_id, request.buyer_id
         )
@@ -1126,15 +1147,14 @@ async def confirm_no_logistics(request: ConfirmNoLogisticsRequest):
 
     if not result or not result.get("success"):
         message = (result or {}).get("error") or (result or {}).get("message") or "无物流发货失败"
+        if (result or {}).get('dock_binding_blocked'):
+            await xianyu_live.auto_delivery_handler._update_delivery_fail_reason(request.order_no, message)
         return {"success": False, "code": 400, "message": message, "data": result}
 
     async with async_session_maker() as session:
-        await OrderService(session).update_order_delivery_info(
-            request.order_no,
-            status="shipped",
-            delivery_method="manual",
-            delivery_content="无物流发货",
-        )
+        saved = await record_no_logistics_confirmation(session, request.order_no, request.account_id, xianyu_live.user_id)
+    if not saved:
+        return {"success": False, "code": 500, "message": "平台已确认发货，但订单状态保存失败，请刷新核实", "data": result}
 
     return {"success": True, "code": 200, "message": "无物流发货成功", "data": result}
 
@@ -1343,6 +1363,12 @@ async def _agree_pickup_deliver_impl(xianyu_live, order_no: str):
     card_type = card.get('type')
     if card_type not in ('text', 'data', 'image', 'api'):
         return {"success": False, "code": 200, "message": f"不支持的卡券类型：{card_type}，请联系卖家", "data": None}
+    if card_type == 'api':
+        try:
+            parse_card_api_config(card.get('api_config'))
+        except CardApiConfigurationError as exc:
+            logger.opt(exception=exc).error("同意后发货的API卡券配置无效：order_no={}", order_no)
+            return delivery_failure_response(f"{exc}，请联系卖家", platform_shipping_confirmed=False)
 
     # 多数量：text/image 固定内容退化为 1；其余按商品「多数量发货」开关决定
     quantity = snapshot['quantity']
@@ -1496,9 +1522,21 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     user_id=order_owner_id, card_id=request.card_id,
                 )
             except CardAccessError as error:
-                return configuration_failure_response(str(error), platform_shipping_confirmed=False)
+                return delivery_failure_response(str(error), platform_shipping_confirmed=False)
         expected_binding = (card_source, dock_record_id)
+        selected_binding = DeliveryCardBinding(request.card_id, card_source, dock_record_id)
+        is_dock_delivery = card_source in ('dock_l1', 'dock_l2')
+        send_options = {"before_send": partial(
+            require_order_dock_delivery, request.order_no, account_id, order_owner_id, request.item_id,
+            binding=selected_binding,
+        )} if is_dock_delivery else {}
+        is_bargain = bool(order_info.get('is_bargain'))
         expected_mode = delivery_card_mode(card)
+        failure = await get_order_dock_delivery_error(
+            request.order_no, account_id, order_owner_id, request.item_id, binding=selected_binding,
+        )
+        if failure:
+            return delivery_failure_response(failure, platform_shipping_confirmed=False)
 
         # 检查订单金额，金额为0时仅在实际发货入口刷新一次订单详情。
         # 正常金额不会请求详情接口，避免普通状态消息带来额外API调用。
@@ -1651,10 +1689,14 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     build_pickup_url(agree_deliver_cfg.get('pickup_url'), request.order_no, order_pk),
                 )
                 logger.info(f"【内部API】订单 {request.order_no} 命中同意后发货，发送提货信息（不确认发货/不免拼/不发卡券）")
-                send_ok = await xianyu_live.auto_delivery_handler._send_text_with_separator(
-                    ws, request.chat_id, request.buyer_id, pickup_text,
-                    user_url=f'https://www.goofish.com/personal?userId={request.buyer_id}',
-                )
+                try:
+                    send_ok = await xianyu_live.auto_delivery_handler._send_text_with_separator(
+                        ws, request.chat_id, request.buyer_id, pickup_text,
+                        user_url=f'https://www.goofish.com/personal?userId={request.buyer_id}',
+                        **send_options,
+                    )
+                except DockDeliveryBlocked as error:
+                    return delivery_failure_response(str(error), platform_shipping_confirmed=False)
                 if send_ok:
                     try:
                         async with async_session_maker() as db_session:
@@ -1715,7 +1757,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     expected_binding=expected_binding, expected_mode=expected_mode,
                 )
             except CardAccessError as error:
-                return configuration_failure_response(str(error), platform_shipping_confirmed=False)
+                return delivery_failure_response(str(error), platform_shipping_confirmed=False)
 
         if skip_shipping_confirm:
             logger.info(
@@ -1740,9 +1782,12 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             logger.info(f"【内部API】开始确认发货: order_no={request.order_no}")
             confirm_result = await xianyu_live.auto_delivery_handler.auto_confirm(
                 order_id=request.order_no,
-                item_id=request.item_id
+                item_id=request.item_id,
+                delivery_binding=selected_binding,
             )
-            
+            if (confirm_result or {}).get('dock_binding_blocked'):
+                return delivery_failure_response(confirm_result['error'], platform_shipping_confirmed=False)
+
             if confirm_result and confirm_result.get('skipped_only_send_card'):
                 only_send_card_mode = True
                 skip_shipping_confirm = True
@@ -1784,14 +1829,19 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             logger.info(f"【内部API】自动确认发货已关闭，跳过确认发货")
 
         # 如果是小刀订单，调用免拼接口（card_only 模式和 send_before_confirm 模式下跳过）
-        if request.is_bargain and not order_already_shipped and not skip_shipping_confirm and not send_before_confirm_mode:
+        if is_bargain and not order_already_shipped and not skip_shipping_confirm and not send_before_confirm_mode:
             logger.info(f"【内部API】检测到小刀订单，调用免拼发货接口: order_no={request.order_no}")
             freeshipping_result = await xianyu_live.auto_delivery_handler.auto_freeshipping(
                 order_id=request.order_no,
                 item_id=request.item_id,
-                buyer_id=request.buyer_id
+                buyer_id=request.buyer_id,
+                delivery_binding=selected_binding,
             )
-            
+            if (freeshipping_result or {}).get('dock_binding_blocked'):
+                return delivery_failure_response(
+                    freeshipping_result['error'], platform_shipping_confirmed=platform_shipping_confirmed,
+                )
+
             if freeshipping_result and freeshipping_result.get('skipped_only_send_card'):
                 only_send_card_mode = True
                 skip_shipping_confirm = True
@@ -1853,7 +1903,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     expected_binding=expected_binding, expected_mode=expected_mode,
                 )
             except CardAccessError as error:
-                return configuration_failure_response(
+                return delivery_failure_response(
                     str(error), platform_shipping_confirmed=platform_shipping_confirmed,
                 )
         
@@ -1896,7 +1946,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                 'dock_record_id': dock_record_id,
             }
             validate_ok = await xianyu_live.auto_delivery_handler._validate_dock_delivery(
-                request.order_no, card_dict
+                request.order_no, card_dict, item_id=request.item_id,
             )
             if not validate_ok:
                 # 获取具体的校验失败原因
@@ -2056,6 +2106,9 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
         failed_indices: list[int] = []
         early_break_reason: str | None = None  # 库存不足 / api 失败导致提前结束的原因
         configuration_break = False  # 配置中途变化时保留已取内容，并阻止后置平台确认。
+        blocked_send_reason: str | None = None
+        blocked_confirm_reason: str | None = None
+        api_fetch_failed = False
         # 收集每条文本消息的发送结果（含 send_future / mid），循环结束后统一等待闲鱼服务端回执，
         # 识别异步风控拦截（CSI_FORBID 等）。图片消息无回执 future，不参与拦截判定。
         send_results: list = []
@@ -2100,7 +2153,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                 early_break_reason = str(error)
                 configuration_break = True
                 if not raw_contents:
-                    return configuration_failure_response(
+                    return delivery_failure_response(
                         early_break_reason, platform_shipping_confirmed=platform_shipping_confirmed,
                     )
                 logger.warning("【内部API】{}: order_no={}, card_id={}", early_break_reason, request.order_no, request.card_id)
@@ -2113,7 +2166,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     "【内部API】{}: order_no={}, card_id={}", early_break_reason, request.order_no, request.card_id,
                 )
                 if not raw_contents:
-                    return configuration_failure_response(
+                    return delivery_failure_response(
                         early_break_reason, platform_shipping_confirmed=platform_shipping_confirmed,
                     )
                 break
@@ -2125,13 +2178,21 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                 content = card.text_content
             elif card.type == 'data':
                 try:
-                    content = db_manager.consume_batch_data(request.card_id)
+                    if is_dock_delivery:
+                        async with async_session_maker() as session:
+                            content = await consume_authorized_dock_data(
+                                session, order_info['item_id'], order_info.get('spec_name'), order_info.get('spec_value'),
+                                user_id=order_owner_id, card_id=request.card_id, expected_binding=expected_binding,
+                                expected_mode=expected_mode,
+                            )
+                    else:
+                        content = db_manager.consume_batch_data(request.card_id)
                 except Exception as error:
-                    early_break_reason = str(error) if isinstance(error, CardConsumptionConfigurationError) else f"消费卡券失败，已停止后续发货：{error}"
+                    early_break_reason = str(error) if isinstance(error, (CardAccessError, CardConsumptionConfigurationError)) else f"消费卡券失败，已停止后续发货：{error}"
                     configuration_break = True
                     logger.opt(exception=error).error("【内部API】消费卡券中断: order_no={}, card_id={}", request.order_no, request.card_id)
                     if not raw_contents:
-                        return configuration_failure_response(early_break_reason, platform_shipping_confirmed=platform_shipping_confirmed)
+                        return delivery_failure_response(early_break_reason, platform_shipping_confirmed=platform_shipping_confirmed)
                     break
                 if not content:
                     if not raw_contents:
@@ -2157,26 +2218,31 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     'card_api_config': card.api_config,
                     'card_description': card.description,
                 }
-                content = await xianyu_live.auto_delivery_handler._get_api_card_content(
-                    rule=rule,
-                    order_id=request.order_no,
-                    item_id=request.item_id,
-                    buyer_id=request.buyer_id,
-                    chat_id=request.chat_id
-                )
-                if not content:
-                    if not raw_contents:
-                        logger.error(f"【内部API】API调用失败，未获取到发货内容")
-                        return {
-                            "success": False,
-                            "code": 500,
-                            "message": "API调用失败",
-                            "data": None
-                        }
-                    early_break_reason = (
-                        f"API 中途失败：第 {i+1}/{quantity} 张未获取到内容"
+                try:
+                    content = await xianyu_live.auto_delivery_handler._get_api_card_content(
+                        rule=rule,
+                        order_id=request.order_no,
+                        item_id=request.item_id,
+                        buyer_id=request.buyer_id,
+                        spec_name=order_info.get('spec_name'),
+                        spec_value=order_info.get('spec_value'),
+                        chat_id=request.chat_id,
+                        before_request=send_options.get("before_send"),
                     )
-                    logger.warning(f"【内部API】{early_break_reason}")
+                except DockDeliveryBlocked as error:
+                    return delivery_failure_response(str(error), platform_shipping_confirmed=platform_shipping_confirmed)
+                except CardApiError as error:
+                    logger.opt(exception=error).error(
+                        "【内部API】取卡失败：order_no={} card_id={} 第 {}/{} 张", request.order_no, card.id, i + 1, quantity,
+                    )
+                    configuration_break = isinstance(error, CardApiConfigurationError)
+                    if not raw_contents:
+                        return delivery_failure_response(
+                            str(error), platform_shipping_confirmed=platform_shipping_confirmed,
+                            code=40003 if configuration_break else 502,
+                        )
+                    early_break_reason = f"第 {i+1}/{quantity} 张取卡失败：{error}"
+                    api_fetch_failed = not configuration_break
                     break
 
             if not content:
@@ -2195,13 +2261,16 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                         f"【内部API】发送图片消息 第 {idx}/{quantity}: {content}"
                         if quantity > 1 else f"【内部API】发送图片消息: {content}"
                     )
-                    await xianyu_live.send_image_msg(
+                    image_result = await xianyu_live.send_image_msg(
                         ws,
                         request.chat_id,
                         request.buyer_id,
                         content,
-                        request.card_id
+                        request.card_id,
+                        **send_options,
                     )
+                    if is_dock_delivery and not (image_result or {}).get("success"):
+                        raise RuntimeError((image_result or {}).get("error_message") or "图片卡券发送失败")
                     final_contents.append(f"[图片]{content}")
                     send_ok = True
                 else:
@@ -2214,15 +2283,24 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                         f"【内部API】发送文本消息 第 {idx}/{quantity}: {rendered[:50]}..."
                         if quantity > 1 else f"【内部API】发送文本消息: {rendered[:50]}..."
                     )
-                    await xianyu_live.auto_delivery_handler._send_text_with_separator(
+                    send_ok = await xianyu_live.auto_delivery_handler._send_text_with_separator(
                         ws,
                         request.chat_id,
                         request.buyer_id,
                         rendered,
-                        send_results=send_results
+                        send_results=send_results,
+                        **send_options,
                     )
+                    if not send_ok and is_dock_delivery:
+                        raise RuntimeError("卡券消息未全部发送成功")
                     final_contents.append(rendered)
-                    send_ok = True
+            except DockDeliveryBlocked as error:
+                blocked_send_reason = early_break_reason = str(error)
+                configuration_break = True
+                if card.type not in ('data', 'api') and not any(r.get("success") for r in send_results):
+                    return delivery_failure_response(blocked_send_reason, platform_shipping_confirmed=platform_shipping_confirmed)
+                final_contents.append(content)
+                break
             except Exception as send_err:
                 # 发送失败时仍把"原始内容"写入 final_contents 但带失败标记，保证库存被消费的卡密
                 # 都能在订单 delivery_content 中追溯，避免数据丢失。商家可从这里手动复制转发。
@@ -2308,9 +2386,10 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
 
         # ============ "卡券发送成功再确认发货"模式：卡券已发送，现在执行确认发货 ============
         send_before_confirm_fail_msg: str | None = None
-        if send_before_confirm_mode and configuration_break:
+        delivery_stopped = configuration_break or api_fetch_failed
+        if send_before_confirm_mode and delivery_stopped:
             send_before_confirm_fail_msg = (
-                f"⚠️ 已取出 {actual_count}/{quantity} 张卡券后配置发生变化，已跳过确认发货；"
+                f"⚠️ 仅取出 {actual_count}/{quantity} 张卡券，已跳过确认发货：{early_break_reason}；"
                 "已取内容已保存在订单中，请人工核实并补发剩余卡券后确认发货"
             )
             if card_intercept_reason:
@@ -2320,12 +2399,13 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             logger.info(f"【内部API】卡券全部发送成功，开始执行确认发货: order_no={request.order_no}")
             if xianyu_live.is_auto_confirm_enabled():
                 # 先执行免拼（如果是小刀订单）
-                if request.is_bargain:
+                if is_bargain:
                     logger.info(f"【内部API】send_before_confirm 模式：卡券发送后调用免拼接口: order_no={request.order_no}")
                     freeshipping_result = await xianyu_live.auto_delivery_handler.auto_freeshipping(
                         order_id=request.order_no,
                         item_id=request.item_id,
-                        buyer_id=request.buyer_id
+                        buyer_id=request.buyer_id,
+                        delivery_binding=selected_binding,
                     )
                     if freeshipping_result and freeshipping_result.get('skipped_only_send_card'):
                         only_send_card_mode = True
@@ -2334,6 +2414,10 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                         logger.info(
                             f"【内部API】订单 {request.order_no} 后置免拼发货已被只发卡券开关拦截"
                         )
+                    elif (freeshipping_result or {}).get('dock_binding_blocked'):
+                        configuration_break = delivery_stopped = True
+                        blocked_confirm_reason = early_break_reason = freeshipping_result['error']
+                        send_before_confirm_fail_msg = f"卡券已发送，后续平台发货已停止：{blocked_confirm_reason}"
                     elif freeshipping_result and freeshipping_result.get('success'):
                         platform_shipping_confirmed = True
                         logger.info(f"【内部API】卡券发送后免拼发货成功: order_no={request.order_no}")
@@ -2341,10 +2425,11 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                         fs_error = freeshipping_result.get('error', '未知错误') if freeshipping_result else '未知错误'
                         logger.warning(f"【内部API】卡券发送后免拼发货失败: {fs_error}，order_no={request.order_no}")
 
-                if not only_send_card_mode:
+                if not only_send_card_mode and not delivery_stopped:
                     confirm_result = await xianyu_live.auto_delivery_handler.auto_confirm(
                         order_id=request.order_no,
-                        item_id=request.item_id
+                        item_id=request.item_id,
+                        delivery_binding=selected_binding,
                     )
                     if confirm_result and confirm_result.get('skipped_only_send_card'):
                         only_send_card_mode = True
@@ -2354,6 +2439,10 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                             f"【内部API】订单 {request.order_no} 后置确认发货已被只发卡券开关拦截，"
                             f"按只发卡券结果落库"
                         )
+                    elif (confirm_result or {}).get('dock_binding_blocked'):
+                        configuration_break = delivery_stopped = True
+                        blocked_confirm_reason = early_break_reason = confirm_result['error']
+                        send_before_confirm_fail_msg = f"卡券已发送，后续平台发货已停止：{blocked_confirm_reason}"
                     elif confirm_result and confirm_result.get('success'):
                         platform_shipping_confirmed = True
                         logger.info(f"【内部API】🎉 卡券发送后确认发货成功: order_no={request.order_no}")
@@ -2372,7 +2461,8 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             logger.warning(f"【内部API】卡券发送存在失败（{send_failed_count}张），跳过确认发货: order_no={request.order_no}")
 
         # ============ 累计发货次数（按实际发出的张数） ============
-        for _ in range(actual_count):
+        quantity_sent = (0 if blocked_send_reason else send_success_count) if is_dock_delivery else actual_count
+        for _ in range(quantity_sent):
             try:
                 db_manager.increment_delivery_count(request.card_id)
             except Exception as cnt_err:
@@ -2436,7 +2526,8 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
         only_send_card_result = only_send_card_mode and not platform_shipping_confirmed
         # 配置中断且尚未平台确认时保留真实状态，并保留已取内容与防重复标记。
         # 独立标记不能伪称账号开启了只发卡券，调用方据此保留状态并提示人工处理。
-        delivery_incomplete = configuration_break and not platform_shipping_confirmed
+        delivery_incomplete = api_fetch_failed or (configuration_break and not platform_shipping_confirmed)
+        preserve_platform_status = only_send_card_result or (delivery_incomplete and not platform_shipping_confirmed)
 
         # 先构造完整发货结果，配置中断时与订单状态、防重标记原子保存。
         if quantity_degraded_for_dock:
@@ -2469,7 +2560,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
         # 在 success_msg 末尾追加部分异常说明（库存不足 / 发送失败），让前端调用方一眼看到
         if partial_warn_msg:
             success_msg = f"{success_msg}（{partial_warn_msg}）"
-        if configuration_break:
+        if delivery_stopped:
             if closed_order_card_only:
                 platform_notice = "订单已关闭"
             elif platform_shipping_confirmed:
@@ -2482,6 +2573,11 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             )
             if send_failed_count:
                 success_msg += f"；其中 {send_failed_count} 张发送失败，请从订单已保存内容中复制补发"
+            if blocked_send_reason:
+                send_notice = "已停止发送其余内容" if any(r.get("success") for r in send_results) else "本次未发送卡券"
+                success_msg = f"{blocked_send_reason}；{send_notice}，已取出的卡券已保存、未自动结算；{platform_notice}"
+            elif blocked_confirm_reason:
+                success_msg = f"{send_before_confirm_fail_msg}；{platform_notice}，请补齐对接码后核实原单，勿重复发卡"
         # 追加拦截提示，让手动发货弹窗（backend-web 直接复用本 message）也能看到
         if intercept_written_msg:
             success_msg = f"{success_msg}（{intercept_written_msg}）"
@@ -2499,7 +2595,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             "platform_shipping_confirmed": platform_shipping_confirmed,
             # 多数量发货：本次实际成功发出的张数（可能 < quantity，例如 data/api 中途耗尽）
             "quantity_requested": requested_quantity,
-            "quantity_sent": actual_count,
+            "quantity_sent": quantity_sent,
             # 对接卡券多数量退化标记：True 表示原本订单 quantity>1 但因对接卡券强制退化为 1 张,
             # 调用方应据此向商家提示：手动补发剩余/拆单/改用自有卡券。
             "quantity_degraded_for_dock_card": quantity_degraded_for_dock,
@@ -2528,14 +2624,20 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
         delivery_record_saved = False
         delivery_record_error = None
         result_values = {}
-        if configuration_break:
+        if delivery_stopped:
             # 与状态、防重标记及已取内容同一事务保存中断结果，避免续售误判完成。
             result_values["delivery_result"] = {
                 key: value for key, value in response_data.items()
                 if key not in {"content", "image_url"}
             }
             result_values["delivery_result"]["message"] = success_msg
-        if card_source in ('dock_l1', 'dock_l2') and dock_record_id:
+        dock_binding_blocked = bool(blocked_send_reason or blocked_confirm_reason)
+        if dock_binding_blocked:
+            response_data["dock_binding_blocked"] = True
+            result_values["delivery_result"].update(
+                dock_binding_blocked=True, dock_binding=selected_binding.as_result(),
+            )
+        if is_dock_delivery and not blocked_send_reason:
             # 与内容/状态同事务保存处理中标记，不在结算审计单独提交前暴露为可续售。
             result_values.setdefault("delivery_result", {
                 **response_data, "message": "已取卡券，代理结算处理中，请勿重复发卡",
@@ -2555,7 +2657,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     delivery_record_notice = (
                         f"【内部API】订单 {request.order_no} card_only 模式：已记录补发卡券内容（订单状态保持已关闭，共 {actual_count} 张）"
                     )
-                elif only_send_card_result or delivery_incomplete:
+                elif preserve_platform_status:
                     delivery_record_saved = await order_service.record_card_only_delivery(
                         order_no=request.order_no,
                         delivery_method=request.delivery_method,
@@ -2579,7 +2681,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     delivery_record_notice = (
                         f"【内部API】订单 {request.order_no} 状态已更新为已发货（共 {actual_count} 张）"
                     )
-                if configuration_break and not delivery_record_saved:
+                if delivery_stopped and not delivery_record_saved:
                     raise RuntimeError("发货状态、已取内容与中断结果未能保存")
                 logger.info(delivery_record_notice)
                 # 在状态更新之后写 fail_reason 提示（避免被 update_order_delivery_info 内部清空）
@@ -2591,19 +2693,21 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     combined_fail_reasons.append(send_before_confirm_fail_msg)
                 if intercept_warn_msg:
                     combined_fail_reasons.append(intercept_warn_msg)
+                if delivery_stopped and not combined_fail_reasons:
+                    combined_fail_reasons.append(success_msg)
                 if combined_fail_reasons:
                     final_fail_reason = "；".join(combined_fail_reasons)
                     failure_reason_saved = await order_service.update_order_delivery_fail_reason(
                         request.order_no, final_fail_reason
                     )
-                    if configuration_break and not failure_reason_saved:
+                    if delivery_stopped and not failure_reason_saved:
                         raise RuntimeError("发货结果已保存，但失败原因字段未能保存")
                     logger.warning(
                         f"【内部API】订单 {request.order_no} 失败原因已写入: {final_fail_reason}"
                     )
         except Exception as e:
             logger.exception(f"【内部API】更新订单状态失败: order_no={request.order_no}, {e}")
-            if configuration_break:
+            if delivery_stopped:
                 delivery_record_error = str(e)
 
         # ============ 对接卡券：按实际发出的张数创建 N 笔代理订单 ============
@@ -2611,7 +2715,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
         # 由 _create_agent_order 内部按单价逐笔扣货主余额并分润给上下级，
         # 与"按数量倒 N 笔"的财务结算策略一致（避免 N 倍金额单笔订单引起退款核对失真）。
         agent_settlement_errors = []
-        if card_source in ('dock_l1', 'dock_l2') and dock_record_id:
+        if is_dock_delivery and not blocked_send_reason:
             card_dict = {
                 'id': request.card_id,
                 'card_source': card_source,
@@ -2644,12 +2748,12 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             # 初次 pending 审计失败时仍保留首次原子防重标记，并尽力更新真实失败提示。
             async with async_session_maker() as failure_session:
                 failure_service = OrderService(failure_session)
-                failure_result = {**response_data, "message": success_msg}
+                failure_result = {**result_values.get("delivery_result", {}), **response_data, "message": success_msg}
                 if closed_order_card_only:
                     failure_saved = await failure_service.record_delivery_for_closed_order(
                         request.order_no, request.delivery_method, combined_content, delivery_result=failure_result,
                     )
-                elif only_send_card_result or delivery_incomplete:
+                elif preserve_platform_status:
                     failure_saved = await failure_service.record_card_only_delivery(
                         request.order_no, request.delivery_method, combined_content, delivery_result=failure_result,
                     )
@@ -2663,7 +2767,10 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
 
         # ============ 写入发货消息日志（与实时自动发货一致，供"发送状态"列展示） ============
         # 拦截判定已在上方同步完成，此处可直接定终态：发送层失败 / 平台拦截 → failed，否则 success。
-        if send_failed_count > 0:
+        if blocked_send_reason:
+            log_send_status = "failed"
+            log_fail_reason = blocked_send_reason
+        elif send_failed_count > 0:
             log_send_status = "failed"
             log_fail_reason = (
                 f"共 {send_failed_count} 张消息发送失败（第 {','.join(map(str, failed_indices))} 张），请手动补发"
@@ -2683,7 +2790,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             send_status=log_send_status,
             send_fail_reason=log_fail_reason,
             delivery_content=combined_content,
-            business_fail_reason=success_msg if agent_settlement_errors or configuration_break else None,
+            business_fail_reason=success_msg if agent_settlement_errors or delivery_stopped else None,
         )
 
         if delivery_record_error:
@@ -2706,8 +2813,8 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             }
 
         return {
-            "success": not bool(agent_settlement_errors),
-            "code": 40003 if agent_settlement_errors else 200,
+            "success": not (agent_settlement_errors or dock_binding_blocked),
+            "code": 40003 if agent_settlement_errors or dock_binding_blocked else 200,
             "message": success_msg,
             "data": response_data
         }

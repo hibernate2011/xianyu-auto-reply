@@ -14,6 +14,7 @@ import asyncio
 import json
 import random
 import time
+from functools import partial
 import aiohttp
 from typing import Optional
 from loguru import logger
@@ -26,7 +27,7 @@ from common.services.im_token_api import (
     ImTokenApiResult,
     extract_im_access_token,
     is_session_expired_token_result,
-    request_im_token_with_fallback,
+    request_configured_im_token,
 )
 from common.services.risk_control_log_query_service import (
     check_account_processing_risk_control_log,
@@ -34,8 +35,9 @@ from common.services.risk_control_log_query_service import (
 )
 from common.services.token_renewal_cache_service import delete_token_cache
 from common.services.token_api_mode import (
+    TokenApiConfig,
     get_token_api_mode_label,
-    load_token_api_mode,
+    load_token_api_config,
 )
 from common.services.token_request_lock import (
     TokenRequestLockError,
@@ -552,7 +554,7 @@ class CookieTokenManager:
 
     # ==================== 滑块验证处理 ====================
 
-    def _request_captcha_url_sync(self) -> Optional[str]:
+    def _request_captcha_url_sync(self, config: TokenApiConfig) -> Optional[str]:
         """同步重新请求 token 接口，提取一个新鲜的滑块验证链接。
 
         说明：滑块验证在独立线程中执行（asyncio.to_thread），而浏览器需要等待并发槽位/
@@ -560,6 +562,8 @@ class CookieTokenManager:
         "抱歉，页面访问出现了问题"。本方法在浏览器就绪后被回调，使用同步 requests 重新
         触发一次 token 接口，拿到最新的验证链接再交给浏览器导航，从源头规避链接过期。
 
+        Args:
+            config: 本轮已选定的 Token 接口配置。
         Returns:
             新的验证 URL；若接口已不再要求验证或解析失败则返回 None（此时沿用原链接）。
         """
@@ -574,7 +578,7 @@ class CookieTokenManager:
             logger.info(f"【{self.cookie_id}】浏览器就绪，重新请求新鲜的滑块验证链接...")
             # 与远程过滑块接口共用同一份"凭 Cookie 重取链接"逻辑（common.token_refetch）
             res = request_fresh_captcha_url(
-                self.cookie_id, self.cookies, self.cookies_str, self.device_id
+                self.cookie_id, self.cookies, self.cookies_str, self.device_id, config=config
             )
 
             # 无论最终拿到 Token 还是新验证链接，都先把接口下发的 Cookie 合并进
@@ -654,8 +658,15 @@ class CookieTokenManager:
             logger.warning(f"【{self.cookie_id}】读取远程过滑块配置失败（走本机逻辑）: {self._safe_str(e)}")
         return None
 
-    async def handle_captcha_verification(self, res_json: dict) -> str | None:
-        """处理滑块验证，返回新的cookies字符串"""
+    async def handle_captcha_verification(self, res_json: dict, config: TokenApiConfig) -> str | None:
+        """处理 Token 请求触发的滑块。
+
+        Args:
+            res_json: Token 接口的响应。
+            config: 本轮已选定的 Token 接口配置。
+        Returns:
+            更新后的 Cookie 字符串；验证未完成时返回 None。
+        """
         try:
             import os
 
@@ -752,6 +763,9 @@ class CookieTokenManager:
                 # 读取全局"远程过滑块"配置（system_settings，仅管理员可配）。
                 # 配置了则优先走远程接口；远程超时/不可用时回退本机逻辑。
                 remote_config = await self._load_remote_captcha_config()
+                if remote_config and config.remote_settings.is_personal:
+                    # 重取 Token 走本端回调，以免滑块服务用它自己的系统配置取 Token。
+                    remote_config = {**remote_config, "pass_cookies": False}
 
                 # 真实鼠标任务先按权重排队，其他模式保持使用原浏览器任务专用线程池；
                 # 两条路径都不占用 asyncio 默认线程池，避免饿死 aiohttp 的 DNS 解析。
@@ -759,7 +773,7 @@ class CookieTokenManager:
                 # 返回 (是否成功, cookies, 通过引擎: remote/real_mouse/playwright/drissionpage/None)
                 slider_args = (
                     f"{self.cookie_id}", verification_url, True, False, 20,
-                    self.cookies_str, self._request_captcha_url_sync, remote_config,
+                    self.cookies_str, partial(self._request_captcha_url_sync, config), remote_config,
                 )
                 selected_slider_mode = await refresh_slider_mode_from_database()
                 if (
@@ -1103,14 +1117,16 @@ class CookieTokenManager:
             )
             return None
 
-    async def _request_token_with_current_cookies(self) -> ImTokenApiResult:
-        token_api_mode = await load_token_api_mode(self.cookie_id)
+    async def _request_token_with_current_cookies(self, config: TokenApiConfig) -> ImTokenApiResult:
         logger.info(
             f"【{self.cookie_id}】发起Token刷新API请求，"
-            f"使用{get_token_api_mode_label(token_api_mode)}"
+            f"使用{get_token_api_mode_label(config.mode)}，来源={config.remote_settings.source}"
         )
-        result = await request_im_token_with_fallback(
-            self.cookies_str, self.device_id, api_mode=token_api_mode, log_tag=self.cookie_id
+        result = await request_configured_im_token(
+            self.cookies_str,
+            self.device_id,
+            config=config,
+            log_tag=self.cookie_id,
         )
         if result.device_id and result.device_id != self.device_id:
             self.device_id = result.device_id
@@ -1134,12 +1150,15 @@ class CookieTokenManager:
         self,
         captcha_retry_count: int = 0,
         token_expiry_retry_count: int = 0,
+        *,
+        config: TokenApiConfig | None = None,
     ):
         """刷新token
         
         Args:
             captcha_retry_count: 滑块验证重试次数，用于防止无限递归
             token_expiry_retry_count: 令牌过期重试次数（FAIL_SYS_TOKEN_EXOIRED/EXPIRED），用于防止无限重试
+            config: 已选定的本轮请求配置；新一轮取 Token 时重新读库。
         """
         notification_sent = False
         
@@ -1271,7 +1290,9 @@ class CookieTokenManager:
                 except Exception as reload_e:
                     logger.warning(f"【{self.cookie_id}】从数据库重新加载cookie失败，继续使用当前cookie: {self._safe_str(reload_e)}")
 
-            api_result = await self._request_token_with_current_cookies()
+            if config is None:
+                config = await load_token_api_config(self.cookie_id)
+            api_result = await self._request_token_with_current_cookies(config)
             new_token = extract_im_access_token(api_result.response_json)
 
             # Session过期先于滑块判断：Cookie 已失效时滑块验证结果同样无效，
@@ -1285,7 +1306,7 @@ class CookieTokenManager:
                 if refresh_result == "no_credentials":
                     # 长登录续期失败时，当前 Cookie 仍可能可用。直接请求 Token 复验一次。
                     logger.info(f"【{self.cookie_id}】未配置账号密码，使用续期后的Cookie复验登录态")
-                    api_result = await self._request_token_with_current_cookies()
+                    api_result = await self._request_token_with_current_cookies(config)
                     new_token = extract_im_access_token(api_result.response_json)
                     if not new_token and is_session_expired_token_result(api_result):
                         from common.db.compat import db_manager
@@ -1308,7 +1329,7 @@ class CookieTokenManager:
                 elif refresh_result is True:
                     # 刷新成功，清除旧缓存并重新获取token
                     await self._delete_cached_token()
-                    return await self._refresh_token_with_lock(captcha_retry_count + 1)
+                    return await self._refresh_token_with_lock(captcha_retry_count + 1, config=config)
                 elif refresh_result == "skipped_cooldown":
                     # 密码登录冷却期内跳过：包括「上次登录冷却 300 秒内」与「账密错误
                     # 冷却 5 小时内」两种确定性可恢复状态。账号本身一切正常，只是
@@ -1319,7 +1340,6 @@ class CookieTokenManager:
                     self.current_token = None
                     await self._delete_cached_token()
                     return None
-
                 else:
                     notification_sent = True
                     self.last_token_refresh_status = "failed_session_expired"
@@ -1361,7 +1381,7 @@ class CookieTokenManager:
 
                 try:
                     captcha_start_time = time.time()
-                    new_cookies_str = await self.handle_captcha_verification(res_json)
+                    new_cookies_str = await self.handle_captcha_verification(res_json, config)
                     captcha_duration = time.time() - captcha_start_time
 
                     if self.last_token_refresh_status in (
@@ -1414,7 +1434,7 @@ class CookieTokenManager:
                         self._clear_refetch_state()
                         await self._delete_cached_token()
                         return await self._refresh_token_with_lock(
-                            captcha_retry_count=captcha_retry_count + 1
+                            captcha_retry_count=captcha_retry_count + 1, config=config
                         )
                     logger.error(f"【{self.cookie_id}】滑块验证失败")
                     self._clear_refetch_state()
@@ -1441,6 +1461,7 @@ class CookieTokenManager:
                     return await self._refresh_token_with_lock(
                         captcha_retry_count=captcha_retry_count,
                         token_expiry_retry_count=token_expiry_retry_count + 1,
+                        config=config,
                     )
             except Exception as retry_e:
                 logger.warning(f"【{self.cookie_id}】令牌过期重试判断异常: {self._safe_str(retry_e)}")

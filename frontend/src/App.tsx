@@ -23,6 +23,7 @@ import { GetSourceCode } from '@/pages/auth/GetSourceCode'
 // 页面组件懒加载，按需加载提升首屏速度
 const Dashboard = React.lazy(() => import('@/pages/dashboard/Dashboard').then(m => ({ default: m.Dashboard })))
 const Home = React.lazy(() => import('@/pages/home/Home').then(m => ({ default: m.Home })))
+const SelfUnblock = React.lazy(() => import('@/pages/home/SelfUnblock').then(m => ({ default: m.SelfUnblock })))
 const OnlineInstall = React.lazy(() => import('@/pages/online-install/OnlineInstall').then(m => ({ default: m.OnlineInstall })))
 const DataOverview = React.lazy(() => import('@/pages/data_analysis/DataOverview').then(m => ({ default: m.DataOverview })))
 const Accounts = React.lazy(() => import('@/pages/accounts/Accounts').then(m => ({ default: m.Accounts })))
@@ -39,6 +40,7 @@ const MessageFilters = React.lazy(() => import('@/pages/messageFilters/MessageFi
 const Feedback = React.lazy(() => import('@/pages/feedback/Feedback'))
 const Announcements = React.lazy(() => import('@/pages/announcements/Announcements').then(m => ({ default: m.Announcements })))
 const PopupAnnouncements = React.lazy(() => import('@/pages/announcements/PopupAnnouncements').then(m => ({ default: m.PopupAnnouncements })))
+const SiteMessages = React.lazy(() => import('@/pages/site_messages/SiteMessages').then(m => ({ default: m.SiteMessages })))
 const AdManage = React.lazy(() => import('@/pages/advertisements/AdManage'))
 const AdApply = React.lazy(() => import('@/pages/advertisements/AdApply'))
 const Tutorial = React.lazy(() => import('@/pages/tutorial/Tutorial').then(m => ({ default: m.Tutorial })))
@@ -81,6 +83,7 @@ const CollectFallbackAccount = React.lazy(() => import('@/pages/product-monitor/
 
 // 管理员页面懒加载
 const Users = React.lazy(() => import('@/pages/admin/Users').then(m => ({ default: m.Users })))
+const PaymentOrders = React.lazy(() => import('@/pages/admin/PaymentOrders').then(m => ({ default: m.PaymentOrders })))
 const Logs = React.lazy(() => import('@/pages/admin/Logs').then(m => ({ default: m.Logs })))
 const AutoReplyLogs = React.lazy(() => import('@/pages/autoReplyLogs/AutoReplyLogs').then(m => ({ default: m.AutoReplyLogs })))
 const RiskLogs = React.lazy(() => import('@/pages/admin/RiskLogs').then(m => ({ default: m.RiskLogs })))
@@ -325,6 +328,7 @@ function App() {
         <Routes>
           {/* Public routes */}
           <Route path="/" element={<Home />} />
+          <Route path="/self-unblock" element={<SelfUnblock />} />
           <Route path="/online-install" element={<OnlineInstall />} />
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
@@ -402,6 +406,7 @@ function App() {
 
             {/* Admin routes */}
             <Route path="admin/users" element={<Users />} />
+            <Route path="admin/payment-orders" element={<PaymentOrders />} />
             <Route path="admin/logs" element={<Logs />} />
             <Route path="admin/account-login-logs" element={<AccountLoginLogs />} />
             <Route path="admin/user-login-logs" element={<UserLoginLogs />} />
@@ -434,6 +439,7 @@ function App() {
             <Route path="admin/announcements" element={<Announcements />} />
             <Route path="admin/ad-manage" element={<AdManage />} />
             <Route path="admin/popup-announcements" element={<PopupAnnouncements />} />
+            <Route path="admin/site-messages" element={<SiteMessages />} />
           </Route>
 
           {/* Catch all */}

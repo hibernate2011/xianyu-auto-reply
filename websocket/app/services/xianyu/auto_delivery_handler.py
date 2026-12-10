@@ -16,15 +16,28 @@ import time
 import hashlib
 import aiohttp
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from loguru import logger
 from sqlalchemy import select
 
+from app.services.shipping import ConfirmShippingService, FreeshippingService
 from app.services.xianyu.delivery_utils import (
     process_delivery_content_with_description,
     replace_order_context_variables as _replace_order_context_variables,
     recursive_replace_params
 )
 from app.services.xianyu.delivery_precheck import DeliveryPrecheckMixin
+from app.services.xianyu.internal_card_delivery import consume_authorized_dock_data, load_authorized_delivery_card
+from app.services.xianyu.order_dock_delivery import (
+    DeliveryCardBinding,
+    DeliveryCardSelection,
+    DockDeliveryBlocked,
+    delivery_card_binding,
+    get_order_dock_delivery_error,
+    require_delivery_dock_codes,
+    require_order_dock_delivery,
+    select_automatic_delivery_card,
+)
 from app.services.xianyu.yifan_api_handler import YifanApiHandler
 from common.db.compat import db_manager
 from common.db.session import async_session_maker
@@ -32,14 +45,14 @@ from common.models.agent_order import AgentOrder
 from common.models.card import Card as CardModel
 from common.models.dock_record import DockRecord
 from common.models.system_setting import SystemSetting
-from common.services.card_access import CardAccess
+from common.services.card_access import CardAccessError
+from common.services.card_api import CardApiBody, CardApiConfigurationError, CardApiError, parse_card_api_config, request_api_card_content
 from common.services.card_consumption_errors import CardConsumptionConfigurationError
-from common.services.agent_delivery_settlement import AgentSettlementCommitUncertainError, record_and_settle_agent_deliveries
+from common.services.agent_delivery_settlement import AgentSettlementCommitUncertainError, settle_agent_deliveries
 from common.services.order_delivery_result import has_incomplete_delivery
 from common.services.order_service import OrderDetailService, OrderService
 from common.services.settlement_service import SettlementService
 from common.utils.fish_nick_utils import get_buyer_fish_nick
-from common.utils.response_field import extract_card_api_response_content
 from common.utils.xianyu_utils import trans_cookies
 from common.db.query_conditions import not_deleted
 
@@ -71,11 +84,6 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
         self._last_delivery_fail_reason = None
         # 最近一次获取的买家闲鱼明文昵称（pre_check 阶段获取，供写库及备注/API 变量复用）
         self._current_buyer_fish_nick = None
-        # 最近一次匹配到的卡券来源/类型（供多数量循环判断是否退化为单张）
-        # - card_source: own / dock_l1 / dock_l2，对接卡券类需在多数量场景退化为 1 张避免代理订单结算 bug
-        # - card_type:   text / data / image / api / yifan_api，固定内容类（text/image）需退化为 1 张避免重复发同样内容
-        self._last_delivery_card_source = None
-        self._last_delivery_card_type = None
     
     # ==================== 属性代理 ====================
     
@@ -210,11 +218,15 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
     async def send_msg(self, websocket, chat_id, send_user_id, content):
         return await self.parent.send_msg(websocket, chat_id, send_user_id, content)
     
-    async def send_image_msg(self, websocket, chat_id, send_user_id, image_url, card_id=None, keyword=None, default_reply_item_id=None, image_index=None):
-        return await self.parent.send_image_msg(websocket, chat_id, send_user_id, image_url, card_id=card_id, keyword=keyword, default_reply_item_id=default_reply_item_id, image_index=image_index)
+    async def send_image_msg(self, websocket, chat_id, send_user_id, image_url, card_id=None, keyword=None,
+                             default_reply_item_id=None, image_index=None, **kwargs):
+        """委托账号发送图片，透传代销发货校验回调。"""
+        return await self.parent.send_image_msg(websocket, chat_id, send_user_id, image_url, card_id=card_id,
+                                              keyword=keyword, default_reply_item_id=default_reply_item_id,
+                                              image_index=image_index, **kwargs)
     
     async def _send_msg_with_retry(self, websocket, chat_id: str, send_user_id: str,
-                                    content: str, max_retries: int = 5, retry_delay: int = 2) -> dict:
+                                    content: str, max_retries: int = 5, retry_delay: int = 2, *, before_send=None) -> dict:
         """发送文本消息（带重试机制）
         
         失败后等待指定秒数再重试，重试时尝试获取最新的WebSocket连接（可能已重连）。
@@ -226,6 +238,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
             content: 消息内容
             max_retries: 最大重试次数
             retry_delay: 重试间隔（秒）
+            before_send: 每次实际发送前执行的异步授权回调；抛错即退出，不重试。
             
         Returns:
             发送结果字典
@@ -233,6 +246,8 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
         current_ws = websocket
         result = None
         for attempt in range(max_retries + 1):
+            if before_send is not None:
+                await before_send()
             result = await self.send_msg(current_ws, chat_id, send_user_id, content)
             if isinstance(result, dict) and result.get("success"):
                 if attempt > 0:
@@ -293,7 +308,9 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 pass
         return result or {"success": False, "mode": "image", "image_url": image_url, "error_message": "重试耗尽仍失败"}
     
-    async def _send_text_with_separator(self, websocket, chat_id: str, send_user_id: str, text: str, msg_time: str = "", user_url: str = "", send_results: list = None) -> bool:
+    async def _send_text_with_separator(self, websocket, chat_id: str, send_user_id: str, text: str,
+                                        msg_time: str = "", user_url: str = "", send_results: list = None,
+                                        *, before_send=None) -> bool:
         """发送文本消息，支持 ###### 分隔符拆分为多条消息
         
         Args:
@@ -303,6 +320,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
             text: 消息内容
             msg_time: 消息时间（用于日志）
             user_url: 用户URL（用于日志）
+            before_send: 每段内容及重试发出前重新校验；失败时停止剩余内容。
             
         Returns:
             是否全部发送成功
@@ -314,7 +332,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
             logger.info(f"【{self.cookie_id}】检测到分隔符，拆分为 {len(messages)} 条消息")
             
             for i, msg in enumerate(messages):
-                result = await self._send_msg_with_retry(websocket, chat_id, send_user_id, msg)
+                result = await self._send_msg_with_retry(websocket, chat_id, send_user_id, msg, before_send=before_send)
                 if send_results is not None and isinstance(result, dict):
                     send_results.append(result)
                 send_ok = isinstance(result, dict) and result.get("success", False)
@@ -336,7 +354,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                     await asyncio.sleep(0.5)
         else:
             # 单条消息直接发送
-            result = await self._send_msg_with_retry(websocket, chat_id, send_user_id, text)
+            result = await self._send_msg_with_retry(websocket, chat_id, send_user_id, text, before_send=before_send)
             if send_results is not None and isinstance(result, dict):
                 send_results.append(result)
             send_ok = isinstance(result, dict) and result.get("success", False)
@@ -513,7 +531,8 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                     delivery_contents: list, send_results: list,
                                     any_send_failed: bool,
                                     defer_send_status_writeback: bool = False,
-                                    *, configuration_stop_reason: str | None = None,
+                                    *, delivery_stop_reason: str | None = None,
+                                    configuration_changed: bool = False,
                                     settlement_fail_reason: str | None = None) -> dict | None:
         """将自动发货的发送结果写入消息日志表
         
@@ -531,7 +550,8 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 开启“卡券发送成功再确认发货”开关时置 True：不在此起后台回写任务，
                 而是返回上下文（log_service/log_id/待确认的 future），交由确认发货前的
                 同步等待统一判定并回写，避免后台任务与同步等待争用同一个 send_future。
-            configuration_stop_reason: 已取部分卡券后配置中断的原因；业务处理失败与实际发送状态分别记录。
+            delivery_stop_reason: 已取部分卡券后停止的原因；业务处理失败与实际发送状态分别记录。
+            configuration_changed: 是否因卡券配置异常中断。
             settlement_fail_reason: 已取对接卡券结算失败原因，不改变真实消息发送状态。
 
         Returns:
@@ -562,8 +582,8 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
             if any_send_failed:
                 errors = [r.get("error_message", "发送失败") for r in send_results if not r.get("success")]
                 error_message = "；".join(errors[:3]) if errors else "部分消息发送失败"
-            if configuration_stop_reason:
-                error_message = "；".join(filter(None, (configuration_stop_reason, error_message)))
+            if delivery_stop_reason:
+                error_message = "；".join(filter(None, (delivery_stop_reason, error_message)))
             if settlement_fail_reason:
                 error_message = "；".join(filter(None, (settlement_fail_reason, error_message)))
 
@@ -586,7 +606,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 "item_id": item_id or None,
                 "order_no": order_id or None,
                 "msg_time": msg_time,
-                "process_status": "failed" if any_send_failed or configuration_stop_reason or settlement_fail_reason else "success",
+                "process_status": "failed" if any_send_failed or delivery_stop_reason or settlement_fail_reason else "success",
                 "decision_reason": "auto_delivery",
                 "reply_strategy": "auto_delivery",
                 "reply_mode": "text",
@@ -600,7 +620,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                     "delivery_count": len(delivery_contents),
                     "send_success": success_count,
                     "send_fail": fail_count,
-                    "delivery_configuration_changed": bool(configuration_stop_reason),
+                    "delivery_configuration_changed": configuration_changed,
                     "agent_settlement_failed": bool(settlement_fail_reason),
                 },
             }
@@ -1309,23 +1329,21 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                         await self._update_delivery_fail_reason(order_id, fail_reason)
                         return
 
-                    # 标记已发货（防重复）+ 启动延迟释放锁（仿正常发货流程）
-                    self.mark_delivery_sent(order_id)
-                    self._lock_hold_info[lock_key] = {
-                        'locked': True,
-                        'lock_time': time.time(),
-                        'release_time': None,
-                        'task': None,
-                    }
-                    delay_task = asyncio.create_task(self._delayed_lock_release(lock_key, delay_minutes=10))
-                    self._lock_hold_info[lock_key]['task'] = delay_task
-
                     logger.info(f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 命中同意后发货，发送提货信息（不确认发货/不免拼/不发卡券）')
-                    send_ok = await self._send_text_with_separator(
-                        websocket, chat_id, send_user_id, pickup_text,
-                        msg_time=msg_time, user_url=user_url,
-                    )
+                    try:
+                        send_ok = await self._send_text_with_separator(
+                            websocket, chat_id, send_user_id, pickup_text, msg_time=msg_time, user_url=user_url,
+                            before_send=partial(require_order_dock_delivery, order_id, self.cookie_id, self.parent.user_id, item_id),
+                        )
+                    except DockDeliveryBlocked as error:
+                        await self._update_delivery_fail_reason(order_id, str(error))
+                        return
                     if send_ok:
+                        self.mark_delivery_sent(order_id)
+                        self._lock_hold_info[lock_key] = {
+                            'locked': True, 'lock_time': time.time(), 'release_time': None,
+                            'task': asyncio.create_task(self._delayed_lock_release(lock_key, delay_minutes=10)),
+                        }
                         try:
                             async with async_session_maker() as db_session:
                                 await OrderService(db_session).record_card_only_delivery(
@@ -1407,13 +1425,14 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                     # 账号开关可能在发货过程中变化；最终必须以平台接口是否已经成功为准落库。
                     platform_shipping_confirmed = bool(pre_check.get('platform_shipping_confirmed'))
                     configuration_break = False
-                    configuration_break_reason = None
+                    api_fetch_failed = False
+                    delivery_stop_reason = None
                     agent_deliveries = []
                     settlement_fail_reason = None
 
-                    # 在循环开始前清空上次的卡券来源/类型记录，避免跨订单残留
-                    self._last_delivery_card_source = None
-                    self._last_delivery_card_type = None
+                    # 同一账号的不同订单可并行；后续取卡只使用本订单先前选中的来源和模式。
+                    delivery_selection = None
+                    delivery_card_type = None
 
                     for i in range(quantity_to_send):
                         try:
@@ -1423,9 +1442,13 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 item_id, item_title, order_id, send_user_id, chat_id, send_user_name,
                                 skip_confirm=skip_shipping_confirm,
                                 closed_order_card_only=closed_order_card_only,
+                                expected_selection=delivery_selection,
                             )
                             if isinstance(delivery_result, dict):
                                 delivery_content = delivery_result.get('content')
+                                if delivery_content:
+                                    delivery_selection = delivery_result['delivery_selection']
+                                    delivery_card_type = delivery_selection.card_type
                                 if delivery_content and delivery_result.get('agent_settlement_card'):
                                     agent_deliveries.append((delivery_result['agent_settlement_card'], delivery_content))
                                 if delivery_result.get('form_only_delivered'):
@@ -1437,16 +1460,17 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 if delivery_result.get('skipped_only_send_card'):
                                     only_send_card_mode = True
                                     skip_shipping_confirm = True
-                                if delivery_result.get('delivery_configuration_changed'):
-                                    configuration_break = True
-                                    configuration_break_reason = (
+                                configuration_break = bool(delivery_result.get('delivery_configuration_changed'))
+                                api_fetch_failed = bool(delivery_result.get('api_fetch_failed'))
+                                if configuration_break or api_fetch_failed:
+                                    delivery_stop_reason = (
                                         delivery_result.get('early_break_reason')
                                         or self._last_delivery_fail_reason
-                                        or "卡券授权配置已变更"
+                                        or "获取卡券失败"
                                     )
                                     logger.warning(
-                                        f"【{self.cookie_id}】订单 {order_id} 卡券配置中断，"
-                                        f"已取 {success_count}/{quantity_to_send} 张，停止后续获取：{configuration_break_reason}"
+                                        f"【{self.cookie_id}】订单 {order_id} 已取 {success_count}/{quantity_to_send} 张，"
+                                        f"停止后续取卡：{delivery_stop_reason}"
                                     )
                                     break
                             else:
@@ -1460,11 +1484,11 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 # 对接卡券退化保护：第 1 张发货完成后，若卡券来源是 dock_l1/dock_l2，
                                 # 立即 break 退化为 1 张，避免后续 N-1 张触发代理订单结算的金额 bug。
                                 # 退化原因详见 internal API deliver_order 注释（手续费重复扣等）。
-                                if quantity_to_send > 1 and self._last_delivery_card_source in ('dock_l1', 'dock_l2'):
+                                if quantity_to_send > 1 and agent_deliveries:
                                     quantity_degraded_for_dock = True
                                     logger.warning(
                                         f"【{self.cookie_id}】订单 {order_id} 对接卡券暂不支持多数量发货，"
-                                        f"已退化为 1 张（原数量 {quantity_to_send}，card_source={self._last_delivery_card_source}）。"
+                                        f"已退化为 1 张（原数量 {quantity_to_send}，card_source={delivery_selection.binding.source}）。"
                                         f"剩余 {quantity_to_send - 1} 张请商家手动补发或改用自有卡券"
                                     )
                                     break
@@ -1472,10 +1496,10 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 # text/image 固定内容卡券退化保护：第 1 张发货完成后，若卡券类型是
                                 # text 或 image，立即 break。这两种类型每次返回相同 text_content/image_url，
                                 # 循环 N 次发同样内容没有业务意义且会打扰买家。
-                                if quantity_to_send > 1 and self._last_delivery_card_type in ('text', 'image'):
+                                if quantity_to_send > 1 and delivery_card_type in ('text', 'image'):
                                     quantity_degraded_for_fixed_content = True
                                     logger.warning(
-                                        f"【{self.cookie_id}】订单 {order_id} 固定内容卡券（{self._last_delivery_card_type} 类型）"
+                                        f"【{self.cookie_id}】订单 {order_id} 固定内容卡券（{delivery_card_type} 类型）"
                                         f"不支持多数量发货，已退化为 1 张（原数量 {quantity_to_send}）。"
                                         f"如需为多数量订单发送不同卡密，请改用 data（批量数据）或 api（接口拉取）类型卡券"
                                     )
@@ -1495,27 +1519,53 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                         except Exception as e:
                             logger.error(f"第 {i+1}/{quantity_to_send} 个卡券获取异常: {self._safe_str(e)}")
 
-                    if agent_deliveries:
+                    blocked_send_reason = None
+                    blocked_confirm_reason = None
+                    agent_binding = delivery_card_binding(agent_deliveries[0][0]) if agent_deliveries else None
+                    if agent_deliveries and not form_delivery_content:
+                        agent_card = agent_deliveries[0][0]
+                        blocked_send_reason = await get_order_dock_delivery_error(
+                            order_id, self.cookie_id, self.parent.user_id, item_id,
+                            binding=agent_binding,
+                        )
+                        if blocked_send_reason and agent_card.get('type') not in ('data', 'api', 'yifan_api'):
+                            self._last_delivery_fail_reason = blocked_send_reason
+                            agent_deliveries.clear()
+                            delivery_contents.clear()
+                    if blocked_send_reason:
+                        configuration_break = True
+                        delivery_stop_reason = blocked_send_reason
+                    if agent_deliveries and not blocked_send_reason:
                         agent_content = form_delivery_content or "\n---\n".join(delivery_contents)
-                        async def record_agent_content():
+                        try:
                             async with async_session_maker() as record_session:
                                 service = OrderService(record_session)
                                 pending_result = {"delivery_incomplete": False, "delivery_configuration_changed": False,
                                                   "agent_settlement_failed": True, "quantity_requested": quantity_to_send,
-                                                  "quantity_sent": len(delivery_contents) or 1,
+                                                  "quantity_sent": 1 if form_delivery_content else 0,
                                                   "platform_shipping_confirmed": platform_shipping_confirmed,
+                                                  "dock_binding": agent_binding.as_result(),
                                                   "message": "已取卡券，代理结算处理中，请勿重复发卡"}
                                 if platform_shipping_confirmed:
-                                    return await service.update_order_delivery_info(order_id, "shipped", "auto", agent_content, local_buyer_fish_nick, delivery_result=pending_result)
-                                return await service.record_card_only_delivery(order_id, "auto", agent_content, local_buyer_fish_nick, delivery_result=pending_result)
-                        settlement_fail_reason = await record_and_settle_agent_deliveries(
-                            self, order_no=order_id, item_id=item_id, buyer_id=send_user_id,
-                            owner_id=self.parent.user_id, content=agent_content,
-                            record_content=record_agent_content, deliveries=agent_deliveries,
-                        )
+                                    saved = await service.update_order_delivery_info(order_id, "shipped", "auto", agent_content, local_buyer_fish_nick, delivery_result=pending_result)
+                                else:
+                                    saved = await service.record_card_only_delivery(order_id, "auto", agent_content, local_buyer_fish_nick, delivery_result=pending_result)
+                                if not saved:
+                                    raise RuntimeError("已取卡内容和防重状态未能保存")
+                        except Exception as error:
+                            logger.opt(exception=error).error("代销发货保存卡券失败: order_id={}", order_id)
+                            settlement_fail_reason = f"卡券已取出，但内容和防重记录保存失败：{error}；本次未执行结算，请核实后处理"
+
+                    delivery_stopped = configuration_break or api_fetch_failed
 
                     # 无需邮寄表单已经在确认发货接口提交成功，只落库，不再发送聊天消息。
                     if form_delivery_content:
+                        if agent_deliveries and not settlement_fail_reason:
+                            db_manager.increment_delivery_count(agent_binding.card_id)
+                            settlement_fail_reason = await settle_agent_deliveries(
+                                self, order_no=order_id, item_id=item_id, buyer_id=send_user_id,
+                                owner_id=self.parent.user_id, deliveries=agent_deliveries,
+                            )
                         self.mark_delivery_sent(order_id)
                         try:
                             async with async_session_maker() as db_session:
@@ -1564,9 +1614,17 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                         self._lock_hold_info[lock_key]['task'] = delay_task
 
                         # 发送所有获取到的发货内容，跟踪发送结果
-                        any_send_failed = False
+                        # 已取内容留在订单中，不能在对接码撤销后发送或重新取卡。
+                        suppressed_send = blocked_send_reason or settlement_fail_reason
+                        send_options = {"before_send": partial(
+                            require_order_dock_delivery, order_id, self.cookie_id, self.parent.user_id, item_id,
+                            binding=agent_binding,
+                        )} if agent_binding else {}
+                        any_send_failed = bool(suppressed_send)
                         send_results = []  # 收集所有发送结果用于写入消息日志
-                        for i, delivery_content in enumerate(delivery_contents):
+                        if suppressed_send:
+                            send_results.append({"success": False, "error_message": suppressed_send})
+                        for i, delivery_content in enumerate(() if suppressed_send else delivery_contents):
                             try:
                                 # 检查是否是带图片的发货内容
                                 if delivery_content.startswith("__DELIVERY_WITH_IMAGES__"):
@@ -1593,7 +1651,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                         # 先发送所有图片，无间隔
                                         for img_idx, image_url in enumerate(image_urls):
                                             if image_url:
-                                                img_result = await self._send_image_msg_with_retry(websocket, chat_id, send_user_id, image_url, card_id=card_id, image_index=img_idx)
+                                                img_result = await self._send_image_msg_with_retry(websocket, chat_id, send_user_id, image_url, card_id=card_id, image_index=img_idx, **send_options)
                                                 if isinstance(img_result, dict):
                                                     send_results.append(img_result)
                                                 img_ok = isinstance(img_result, dict) and img_result.get("success", False)
@@ -1606,7 +1664,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                         
                                         # 再发送文字内容，支持 ###### 分隔符拆分为多条消息
                                         if text_content:
-                                            text_ok = await self._send_text_with_separator(websocket, chat_id, send_user_id, text_content, msg_time, user_url, send_results=send_results)
+                                            text_ok = await self._send_text_with_separator(websocket, chat_id, send_user_id, text_content, msg_time, user_url, send_results=send_results, **send_options)
                                             if not text_ok:
                                                 any_send_failed = True
                                     else:
@@ -1628,7 +1686,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                         # 逐张发送图片，无间隔
                                         for img_idx, image_url in enumerate(image_urls):
                                             if image_url:
-                                                img_result = await self._send_image_msg_with_retry(websocket, chat_id, send_user_id, image_url, card_id=card_id, image_index=img_idx)
+                                                img_result = await self._send_image_msg_with_retry(websocket, chat_id, send_user_id, image_url, card_id=card_id, image_index=img_idx, **send_options)
                                                 if isinstance(img_result, dict):
                                                     send_results.append(img_result)
                                                 img_ok = isinstance(img_result, dict) and img_result.get("success", False)
@@ -1659,7 +1717,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                         image_url = image_data
 
                                     # 发送图片消息
-                                    img_result = await self._send_image_msg_with_retry(websocket, chat_id, send_user_id, image_url, card_id=card_id)
+                                    img_result = await self._send_image_msg_with_retry(websocket, chat_id, send_user_id, image_url, card_id=card_id, **send_options)
                                     if isinstance(img_result, dict):
                                         send_results.append(img_result)
                                     img_ok = isinstance(img_result, dict) and img_result.get("success", False)
@@ -1679,7 +1737,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
 
                                 else:
                                     # 普通文本发货内容，支持 ###### 分隔符拆分为多条消息
-                                    text_ok = await self._send_text_with_separator(websocket, chat_id, send_user_id, delivery_content, msg_time, user_url, send_results=send_results)
+                                    text_ok = await self._send_text_with_separator(websocket, chat_id, send_user_id, delivery_content, msg_time, user_url, send_results=send_results, **send_options)
                                     if not text_ok:
                                         any_send_failed = True
 
@@ -1687,9 +1745,22 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                     if len(delivery_contents) > 1 and i < len(delivery_contents) - 1:
                                         await asyncio.sleep(1)
 
+                            except DockDeliveryBlocked as error:
+                                blocked_send_reason = suppressed_send = delivery_stop_reason = str(error)
+                                configuration_break = delivery_stopped = any_send_failed = True
+                                send_results.append({"success": False, "error_message": blocked_send_reason})
+                                break
                             except Exception as e:
                                 any_send_failed = True
                                 logger.error(f"发送第 {i+1} 条消息失败: {self._safe_str(e)}")
+
+                        if agent_deliveries and not suppressed_send:
+                            if not any_send_failed:
+                                db_manager.increment_delivery_count(agent_binding.card_id)
+                            settlement_fail_reason = await settle_agent_deliveries(
+                                self, order_no=order_id, item_id=item_id, buyer_id=send_user_id,
+                                owner_id=self.parent.user_id, deliveries=agent_deliveries,
+                            )
 
                         # 请求处理中若账号刚切换到只发卡券，后续也必须禁止确认发货，
                         # 并按只发卡券语义写入持久化防重复标记。
@@ -1732,10 +1803,10 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                             any_send_failed=any_send_failed,
                             defer_send_status_writeback=wait_card_receipt,
                             **({"settlement_fail_reason": settlement_fail_reason} if settlement_fail_reason else {}),
-                            **({"configuration_stop_reason": (
+                            **({"delivery_stop_reason": (
                                 f"仅取出 {len(delivery_contents)}/{quantity_to_send} 张卡券，后续发货已停止："
-                                f"{configuration_break_reason}；请人工核实后补发"
-                            )} if configuration_break else {}),
+                                f"{delivery_stop_reason}；请人工核实后补发"
+                            ), "configuration_changed": configuration_break} if delivery_stopped else {}),
                         )
 
                         # "卡券发送成功再确认发货"模式：卡券已发送，现在执行确认发货
@@ -1748,16 +1819,18 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 send_results, delivery_log_ctx, msg_time, order_id
                             )
 
-                        if configuration_break:
+                        if delivery_stopped:
                             logger.warning(
-                                f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 发货已因配置变更中断，跳过后置确认发货'
+                                f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 发货已中断，跳过后置确认发货：{delivery_stop_reason}'
                             )
                         elif settlement_fail_reason:
                             logger.error("已耗卡结算失败，跳过后置确认: order_id={}, reason={}", order_id, settlement_fail_reason)
                         elif send_before_confirm_active and not any_send_failed and not card_intercept_reason:
                             logger.info(f'[{msg_time}] 【{self.cookie_id}】卡券发送成功，开始执行确认发货: order_id={order_id}')
                             if self.is_auto_confirm_enabled():
-                                confirm_result = await self.auto_confirm(order_id, item_id)
+                                confirm_result = await self.auto_confirm(
+                                    order_id, item_id, delivery_binding=delivery_selection.binding if delivery_selection else None,
+                                )
                                 if confirm_result.get('skipped_only_send_card'):
                                     only_send_card_mode = True
                                     skip_shipping_confirm = True
@@ -1765,6 +1838,10 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                         f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} 后置确认发货已被只发卡券开关拦截，'
                                         f'按只发卡券结果落库'
                                     )
+                                elif confirm_result.get('dock_binding_blocked'):
+                                    configuration_break = delivery_stopped = True
+                                    blocked_confirm_reason = delivery_stop_reason = confirm_result['error']
+                                    send_before_confirm_fail_msg = f"卡券已发送，后续平台发货已停止：{blocked_confirm_reason}"
                                 elif confirm_result.get('success'):
                                     platform_shipping_confirmed = True
                                     logger.info(f'[{msg_time}] 【{self.cookie_id}】🎉 卡券发送后确认发货成功: order_id={order_id}')
@@ -1813,54 +1890,65 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                         # 或确认接口已经实际成功。这里必须以最终平台调用结果重新计算，
                         # 否则会把“只发卡券”订单错误更新为 shipped。
                         only_send_card_result = only_send_card_mode and not platform_shipping_confirmed
-                        delivery_incomplete = (configuration_break or bool(settlement_fail_reason)) and not platform_shipping_confirmed
-                        configuration_stop_msg = None
+                        delivery_incomplete = api_fetch_failed or (
+                            (configuration_break or bool(settlement_fail_reason)) and not platform_shipping_confirmed
+                        )
+                        delivery_stop_msg = None
                         result_values = {}
-                        if configuration_break:
+                        if delivery_stopped:
                             platform_notice = (
                                 "订单已关闭" if closed_order_card_only
                                 else "平台已确认发货" if platform_shipping_confirmed
                                 else "平台尚未确认发货"
                             )
-                            configuration_stop_msg = (
+                            delivery_stop_msg = (
                                 f"已取出 {len(delivery_contents)}/{quantity_to_send} 张卡券，后续发货已停止，"
-                                f"{platform_notice}，请人工核实后补发：{configuration_break_reason}"
+                                f"{platform_notice}，请人工核实后补发：{delivery_stop_reason}"
                             )
-                            if any_send_failed:
-                                configuration_stop_msg += "；部分卡券消息发送失败，请核实已取内容并手动补发"
+                            if blocked_send_reason:
+                                send_notice = "已停止发送其余内容" if any(r.get("success") for r in send_results) else "本次未发送卡券"
+                                delivery_stop_msg = f"{blocked_send_reason}；{send_notice}，已取出的卡券已保存、未自动结算；{platform_notice}"
+                            elif blocked_confirm_reason:
+                                delivery_stop_msg = f"{send_before_confirm_fail_msg}；{platform_notice}，请补齐对接码后核实原单，勿重复发卡"
+                            elif any_send_failed:
+                                delivery_stop_msg += "；部分卡券消息发送失败，请核实已取内容并手动补发"
                             if card_intercept_reason:
-                                configuration_stop_msg += f"；卡券疑似被平台拦截（{card_intercept_reason}），请核实买家是否收到"
+                                delivery_stop_msg += f"；卡券疑似被平台拦截（{card_intercept_reason}），请核实买家是否收到"
                             result_values["delivery_result"] = {
                                 "order_no": order_id,
                                 "delivery_method": "auto",
-                                "delivery_type": self._last_delivery_card_type,
+                                "delivery_type": delivery_card_type,
                                 "delivery_incomplete": delivery_incomplete,
-                                "delivery_configuration_changed": True,
+                                "delivery_configuration_changed": configuration_break,
                                 "quantity_requested": quantity_to_send,
-                                "quantity_sent": len(delivery_contents),
+                                "quantity_sent": 0 if suppressed_send else len(delivery_contents),
                                 "only_send_card": only_send_card_result,
                                 "is_card_only": closed_order_card_only,
                                 "platform_shipping_confirmed": platform_shipping_confirmed,
-                                "early_break_reason": configuration_break_reason,
+                                "early_break_reason": delivery_stop_reason,
                                 "send_failed": any_send_failed,
                                 "send_intercepted": bool(card_intercept_reason),
                                 "send_intercept_reason": card_intercept_reason,
-                                "message": configuration_stop_msg,
+                                "message": delivery_stop_msg,
                             }
+                            if blocked_send_reason or blocked_confirm_reason:
+                                result_values["delivery_result"]["dock_binding_blocked"] = True
                         if settlement_fail_reason:
                             result_values.setdefault("delivery_result", {
                                 "delivery_incomplete": delivery_incomplete,
                                 "delivery_configuration_changed": configuration_break,
                                 "quantity_requested": quantity_to_send,
-                                "quantity_sent": len(delivery_contents),
+                                "quantity_sent": 0 if suppressed_send else len(delivery_contents),
                                 "platform_shipping_confirmed": platform_shipping_confirmed,
                             }).update(agent_settlement_failed=True, message=settlement_fail_reason)
-                        elif agent_deliveries:
+                        elif agent_deliveries and not blocked_send_reason:
                             result_values.setdefault("delivery_result", {
                                 "delivery_incomplete": delivery_incomplete,
                                 "delivery_configuration_changed": configuration_break,
                                 "message": "发货及代理结算已完成",
                             })["agent_settlement_failed"] = False
+                        if agent_binding and "delivery_result" in result_values:
+                            result_values["delivery_result"]["dock_binding"] = agent_binding.as_result()
                         card_only_send_fail_msg = None
                         if only_send_card_result:
                             if card_intercept_reason:
@@ -1873,7 +1961,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                     "部分卡券消息发送失败，已记录卡券内容；"
                                     "请检查买家是否收到并手动补发失败内容"
                                 )
-                            if card_only_send_fail_msg and not configuration_break:
+                            if card_only_send_fail_msg and not delivery_stopped:
                                 await self.send_delivery_failure_notification(
                                     send_user_name, send_user_id, item_id,
                                     card_only_send_fail_msg,
@@ -1882,7 +1970,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 )
 
                         # 如果有消息发送失败，额外发通知告知（不影响订单状态）
-                        if any_send_failed:
+                        if any_send_failed and not suppressed_send:
                             fail_notify_msg = "部分发货消息发送失败（WebSocket连接断开），请检查买家是否收到完整内容"
                             logger.error(f'[{msg_time}] 【{self.cookie_id}】订单 {order_id} {fail_notify_msg}')
                             await self.send_delivery_failure_notification(
@@ -1894,9 +1982,9 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                         # 否则会被 update_order_delivery_info 内部的 delivery_fail_reason=None 清空）
                         if settlement_fail_reason:
                             logger.error("代理结算未完成: order_id={}, reason={}", order_id, settlement_fail_reason)
-                        elif configuration_break:
+                        elif delivery_stopped:
                             # 中断结果通知在实际保存后发送，不能提前报告普通发货成功。
-                            logger.warning(f"【{self.cookie_id}】订单 {order_id} {configuration_stop_msg}")
+                            logger.warning(f"【{self.cookie_id}】订单 {order_id} {delivery_stop_msg}")
                         elif agent_deliveries:
                             logger.info("代理结算已完成，等待最终发货结果保存后通知: order_id={}", order_id)
                         elif quantity_degraded_for_dock:
@@ -1914,7 +2002,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                             remaining = max(quantity_to_send - len(delivery_contents), 0)
                             await self.send_delivery_failure_notification(
                                 send_user_name, send_user_id, item_id,
-                                f"⚠️ 固定内容卡券（{self._last_delivery_card_type} 类型）不支持多数量发货："
+                                f"⚠️ 固定内容卡券（{delivery_card_type} 类型）不支持多数量发货："
                                 f"订单数量 {quantity_to_send} 张，仅发送 1 张固定内容（剩余 {remaining} 张未发）。"
                                 f"如需多数量发送不同卡密，请改用 data 或 api 类型卡券",
                                 chat_id,
@@ -1967,7 +2055,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                     delivery_record_notice = (
                                         f"【{self.cookie_id}】订单 {order_id} card_only 模式：已记录补发卡券内容（订单状态保持已关闭）"
                                     )
-                                elif only_send_card_result or delivery_incomplete:
+                                elif only_send_card_result or (delivery_incomplete and not platform_shipping_confirmed):
                                     delivery_record_saved = await order_service.record_card_only_delivery(
                                         order_no=order_id,
                                         delivery_method="auto",
@@ -1990,16 +2078,16 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                         **result_values,
                                     )
                                     delivery_record_notice = f"【{self.cookie_id}】订单 {order_id} 状态已更新为已发货（自动发货）"
-                                if (configuration_break or settlement_fail_reason or agent_deliveries) and not delivery_record_saved:
+                                if (delivery_stopped or settlement_fail_reason or agent_deliveries) and not delivery_record_saved:
                                     raise RuntimeError("发货状态、已取内容与中断结果未能保存")
                                 logger.info(delivery_record_notice)
-                                if configuration_break:
+                                if delivery_stopped:
                                     failure_reason_saved = await order_service.update_order_delivery_fail_reason(
-                                        order_id, configuration_stop_msg,
+                                        order_id, delivery_stop_msg,
                                     )
                                     if not failure_reason_saved:
                                         raise RuntimeError("发货结果已保存，但失败原因字段未能保存")
-                                    logger.warning(f"【{self.cookie_id}】订单 {order_id} 配置中断结果已保存：{configuration_stop_msg}")
+                                    logger.warning(f"【{self.cookie_id}】订单 {order_id} 发货中断结果已保存：{delivery_stop_msg}")
                                 if settlement_fail_reason:
                                     if not await order_service.update_order_delivery_fail_reason(order_id, settlement_fail_reason):
                                         raise RuntimeError("代理结算失败原因未能保存")
@@ -2008,16 +2096,16 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 # delivery_fail_reason=None 清空。card_only 走 record_delivery_for_closed_order
                                 # 不清空 fail_reason 但仍走相同写入路径，保持文案一致便于商家查看。
                                 degraded_warn_msg = None
-                                if quantity_degraded_for_dock:
+                                if not delivery_stopped and not settlement_fail_reason and quantity_degraded_for_dock:
                                     remaining = max(quantity_to_send - len(delivery_contents), 0)
                                     degraded_warn_msg = (
                                         f"⚠️ 对接卡券暂不支持多数量发货：订单数量 {quantity_to_send} 张，"
                                         f"已自动发送 {len(delivery_contents)} 张，剩余 {remaining} 张请手动补发或改用自有卡券"
                                     )
-                                elif quantity_degraded_for_fixed_content:
+                                elif not delivery_stopped and not settlement_fail_reason and quantity_degraded_for_fixed_content:
                                     remaining = max(quantity_to_send - len(delivery_contents), 0)
                                     degraded_warn_msg = (
-                                        f"⚠️ 固定内容卡券（{self._last_delivery_card_type} 类型）不支持多数量发货："
+                                        f"⚠️ 固定内容卡券（{delivery_card_type} 类型）不支持多数量发货："
                                         f"订单数量 {quantity_to_send} 张，仅发送 1 张固定内容（剩余 {remaining} 张未发）。"
                                         f"如需多数量发送不同卡密，请改用 data 或 api 类型卡券"
                                     )
@@ -2038,7 +2126,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 # 记录确认发货或只发卡券流程中的异常原因
                                 # 必须在 update_order_delivery_info 之后，否则会被其内部 delivery_fail_reason=None 清空
                                 delivery_fail_msg = card_only_send_fail_msg or send_before_confirm_fail_msg
-                                if not configuration_break and delivery_fail_msg and not degraded_warn_msg:
+                                if not delivery_stopped and delivery_fail_msg and not degraded_warn_msg:
                                     try:
                                         await order_service.update_order_delivery_fail_reason(
                                             order_id, delivery_fail_msg
@@ -2050,7 +2138,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                         logger.warning(
                                             f"【{self.cookie_id}】订单 {order_id} 写入发货异常原因失败: {self._safe_str(_sbc_err)}"
                                         )
-                                elif not configuration_break and delivery_fail_msg and degraded_warn_msg:
+                                elif not delivery_stopped and delivery_fail_msg and degraded_warn_msg:
                                     # 两者都有时合并写入
                                     combined_reason = f"{degraded_warn_msg}；{delivery_fail_msg}"
                                     try:
@@ -2072,21 +2160,21 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                             if settlement_fail_reason:
                                 await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id,
                                     f"{settlement_fail_reason}；发货结果保存失败：{e}；请立即人工核实，勿重复发卡", chat_id, order_id=order_id)
-                            if configuration_break:
+                            if delivery_stopped:
                                 saved_notice = "发货结果已保存，但失败原因记录失败" if delivery_record_saved else "发货结果保存失败"
                                 logger.error(
-                                    f"【{self.cookie_id}】配置中断落库异常: order_id={order_id}, error={e}, "
+                                    f"【{self.cookie_id}】发货中断落库异常: order_id={order_id}, error={e}, "
                                     f"delivery_result={result_values}, delivery_record_saved={delivery_record_saved}, "
                                     f"delivery_content={combined_content}"
                                 )
                                 await self.send_delivery_failure_notification(
                                     send_user_name, send_user_id, item_id,
-                                    f"{saved_notice}：{e}；{configuration_stop_msg}；"
+                                    f"{saved_notice}：{e}；{delivery_stop_msg}；"
                                     "请立即人工核实本次已取卡券内容、订单和库存，勿直接重试以免重复耗卡",
                                     chat_id, order_id=order_id,
                                 )
                         else:
-                            if agent_deliveries and not settlement_fail_reason and not configuration_break:
+                            if agent_deliveries and not settlement_fail_reason and not delivery_stopped:
                                 result_message = ("卡券发送成功（平台订单保持待发货）" if only_send_card_result
                                                   else "发货成功")
                                 if quantity_degraded_for_dock:
@@ -2096,14 +2184,17 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                             if settlement_fail_reason:
                                 await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id,
                                                                               settlement_fail_reason, chat_id, order_id=order_id)
-                            if configuration_break:
+                            if delivery_stopped:
                                 await self.send_delivery_failure_notification(
                                     send_user_name, send_user_id, item_id,
-                                    f"{configuration_stop_msg}；已取卡券内容已保存到订单，请核实后补发",
+                                    delivery_stop_msg if blocked_send_reason or blocked_confirm_reason else
+                                    f"{delivery_stop_msg}；已取卡券内容已保存到订单，请核实后补发",
                                     chat_id, order_id=order_id,
                                 )
                     else:
-                        fail_msg = self._last_delivery_fail_reason or "未找到匹配的发货规则或获取发货内容失败"
+                        fail_msg = delivery_stop_reason or self._last_delivery_fail_reason or "未找到匹配的发货规则或获取发货内容失败"
+                        if configuration_break and platform_shipping_confirmed:
+                            fail_msg += "；平台已确认发货，但本次未发送卡券，请先核实订单状态"
                         logger.warning(f'[{msg_time}] 【自动发货】{fail_msg}')
                         # card_only 模式：pre_check 已写入"禁止发货原因"且已向买家发送过拦截消息，
                         # 这里若再覆盖 fail_reason 会丢失更精确的禁止发货原因，
@@ -2165,11 +2256,12 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
 
     # ==================== 确认发货 ====================
 
-    async def auto_confirm(self, order_id, item_id=None, retry_count=0, trade_text=None, force: bool = False):
+    async def auto_confirm(self, order_id, item_id=None, retry_count=0, trade_text=None, force: bool = False,
+                           *, delivery_binding: DeliveryCardBinding | None = None):
         """自动确认发货 - 使用重构后的确认发货服务
 
         force=True 用于「同意后发货」买家在提货页点击「同意」后的显式发货动作：
-        绕过「只发卡券」「同意后发货」两个模式守卫，强制真实调用平台确认发货接口。
+        仅跳过模式守卫，仍须通过对接码校验。delivery_binding 为服务端实际选中的卡券来源。
         """
         try:
             if self.is_only_send_card_enabled() and not force:
@@ -2196,9 +2288,6 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 }
             logger.warning(f"【{self.cookie_id}】开始确认发货，订单ID: {order_id}")
 
-            from common.db.session import async_session_maker
-            from common.db.compat import db_manager
-            
             # 获取 account_pk
             account_pk = await db_manager.get_account_pk_by_cookie_id(self.cookie_id)
             if not account_pk:
@@ -2206,14 +2295,12 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 return {"error": "未找到账号信息", "order_id": order_id}
 
             async with async_session_maker() as db_session:
-                from app.services.shipping import ConfirmShippingService
-                
                 # 创建确认发货服务实例
                 confirm_service = ConfirmShippingService(db_session, self.session, account_pk)
                 
                 # 调用确认方法
                 result = await confirm_service.auto_confirm(
-                    order_id, item_id, retry_count, trade_text=trade_text
+                    order_id, item_id, retry_count, trade_text=trade_text, delivery_binding=delivery_binding,
                 )
                 
                 # 同步更新后的cookies
@@ -2228,11 +2315,12 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
             logger.error(f"【{self.cookie_id}】确认发货模块调用失败: {self._safe_str(e)}")
             return {"error": f"确认发货模块调用失败: {self._safe_str(e)}", "order_id": order_id}
 
-    async def auto_freeshipping(self, order_id, item_id, buyer_id, retry_count=0, force: bool = False):
+    async def auto_freeshipping(self, order_id, item_id, buyer_id, retry_count=0, force: bool = False,
+                                *, delivery_binding: DeliveryCardBinding | None = None):
         """自动免拼发货 - 使用重构后的免拼发货服务
 
         force=True 用于「同意后发货」买家在提货页点击「同意」后的显式发货动作：
-        绕过「只发卡券」「同意后发货」两个模式守卫，强制真实调用平台免拼发货接口。
+        仅跳过模式守卫，仍须通过对接码校验。delivery_binding 为服务端实际选中的卡券来源。
         """
         try:
             if self.is_only_send_card_enabled() and not force:
@@ -2259,9 +2347,6 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 }
             logger.warning(f"【{self.cookie_id}】开始免拼发货，订单ID: {order_id}")
 
-            from common.db.session import async_session_maker
-            from common.db.compat import db_manager
-            
             # 获取 account_pk
             account_pk = await db_manager.get_account_pk_by_cookie_id(self.cookie_id)
             if not account_pk:
@@ -2269,13 +2354,13 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 return {"error": "未找到账号信息", "order_id": order_id}
 
             async with async_session_maker() as db_session:
-                from app.services.shipping import FreeshippingService
-                
                 # 创建免拼发货服务实例
                 freeshipping_service = FreeshippingService(db_session, self.session, account_pk)
                 
                 # 调用免拼发货方法
-                result = await freeshipping_service.auto_freeshipping(order_id, item_id, buyer_id, retry_count)
+                result = await freeshipping_service.auto_freeshipping(
+                    order_id, item_id, buyer_id, retry_count, delivery_binding=delivery_binding,
+                )
                 
                 # 同步更新后的cookies
                 if freeshipping_service.cookies_str and freeshipping_service.cookies_str != self.cookies_str:
@@ -2384,6 +2469,8 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
         send_user_name: str = None,
         skip_confirm: bool = False,
         closed_order_card_only: bool = False,
+        *,
+        expected_selection: DeliveryCardSelection | None = None,
     ):
         """自动发货功能 - 根据商品ID获取卡券，执行延时，确认发货，发送内容
 
@@ -2392,6 +2479,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
             closed_order_card_only: 是否属于"禁止发货 + 关闭订单后只发卡券"场景。
                 该场景下对接卡券不发送，避免订单关闭后的额外财务损失；账号级只发卡券模式
                 虽然同样跳过确认接口，但仍按正常规则发送对接卡券。
+            expected_selection: 本订单前一轮已取卡券的来源和模式；变化时不继续取卡。
         """
         try:
             from common.db.compat import db_manager
@@ -2459,25 +2547,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                     "platform_shipping_confirmed": platform_shipping_confirmed,
                 }
             
-            # 按优先级分组：自有 → 一级对接 → 二级对接
-            source_priority = ['own', 'dock_l1', 'dock_l2']
-            source_groups = {}
-            for c in cards:
-                src = c.get('card_source', 'own')
-                source_groups.setdefault(src, []).append(c)
-            
-            # 按优先级选取第一个有且仅有1张卡券的分组
-            card = None
-            for src in source_priority:
-                group = source_groups.get(src, [])
-                if len(group) == 1:
-                    card = group[0]
-                    logger.info(f"✅ 按优先级匹配到卡券: 来源={src}, 卡券={card.get('name')} ({card.get('type')})")
-                    break
-                elif len(group) > 1:
-                    logger.warning(f"⚠️ 来源 {src} 匹配到 {len(group)} 个卡券，跳过此来源（需唯一匹配）")
-                    for i, gc in enumerate(group):
-                        logger.info(f"  {src} 卡券{i+1}: {gc.get('name')} ({gc.get('type')})")
+            card = select_automatic_delivery_card(cards)
             
             if not card:
                 self._last_delivery_fail_reason = f"商品 {item_id} 未在任何来源中唯一匹配到卡券，跳过自动发货（共 {len(cards)} 条关联）"
@@ -2490,15 +2560,13 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 }
             
             # 对接卡券发货前校验：最低售价 + 金额覆盖手续费和成本
-            card_source = card.get('card_source', 'own')
-            dock_record_id = card.get('dock_record_id')
-
-            # 记录本次匹配到的卡券来源/类型，供外层多数量循环判断是否退化为单张：
-            # 1) 对接卡券循环 N 次会触发底层结算逻辑的金额 bug（手续费按张重复扣等）
-            # 2) text/image 类型每次返回固定内容，循环 N 次只是把同一段话/同一张图重复发 N 次，
-            #    业务上无意义且会打扰买家（应该建议商家用 data/api 类型支持多数量场景）
-            self._last_delivery_card_source = card_source
-            self._last_delivery_card_type = card.get('type')
+            binding = delivery_card_binding(card)
+            card_source, dock_record_id = binding.source, binding.dock_id
+            selection = DeliveryCardSelection(binding, card['type'], bool(card.get('use_no_logistics_form')))
+            if expected_selection is not None and selection != expected_selection:
+                return {"content": None, "delivery_configuration_changed": True,
+                        "early_break_reason": "订单商品的卡券来源或发货模式已变更，已停止继续取卡",
+                        "platform_shipping_confirmed": platform_shipping_confirmed}
 
             # card_only 模式（禁止发货 + 主动关闭订单 + 仅发卡券）下，对接卡券会让货主双重亏损：
             #   - 闲鱼订单被关闭 → 买家拿到全额退款
@@ -2517,11 +2585,13 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 return None
 
             if card_source in ('dock_l1', 'dock_l2') and order_id:
-                if not await self._validate_dock_delivery(order_id, card):
+                if not await self._validate_dock_delivery(order_id, card, item_id=item_id):
                     # _validate_dock_delivery 已在内部设置 self._last_delivery_fail_reason
                     logger.warning(f"⚠️ 对接卡券发货校验未通过，跳过自动发货: 订单={order_id}, 来源={card_source}"
                                    f", 原因={self._last_delivery_fail_reason}")
-                    return None
+                    return {"content": None, "delivery_configuration_changed": True,
+                            "early_break_reason": self._last_delivery_fail_reason,
+                            "platform_shipping_confirmed": platform_shipping_confirmed}
             
             # 构建与原有rule格式兼容的数据结构
             rule = {
@@ -2588,6 +2658,15 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                         "platform_shipping_confirmed": platform_shipping_confirmed,
                     }
 
+            if rule['card_type'] == 'api':
+                try:
+                    parse_card_api_config(rule.get('api_config') or rule.get('card_api_config'))
+                except CardApiConfigurationError as error:
+                    self._last_delivery_fail_reason = str(error)
+                    logger.opt(exception=error).error("API卡券配置无效：order_id={} card_id={}", order_id, rule['card_id'])
+                    return {"content": None, "delivery_configuration_changed": True,
+                            "early_break_reason": str(error), "platform_shipping_confirmed": platform_shipping_confirmed}
+
             use_no_logistics_form = rule.get('use_no_logistics_form', False)
             form_trade_text = str(rule.get('card_text_content') or '').strip()
             if use_no_logistics_form:
@@ -2651,7 +2730,13 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                             order_id,
                             item_id,
                             trade_text=form_trade_text if use_no_logistics_form else None,
+                            delivery_binding=binding,
                         )
+                        if confirm_result.get('dock_binding_blocked'):
+                            self._last_delivery_fail_reason = confirm_result['error']
+                            return {"content": None, "delivery_configuration_changed": True,
+                                    "early_break_reason": self._last_delivery_fail_reason,
+                                    "platform_shipping_confirmed": platform_shipping_confirmed}
                         if confirm_result.get('skipped_only_send_card'):
                             if use_no_logistics_form:
                                 self._last_delivery_fail_reason = "只发卡券模式已开启，无法提交无需邮寄表单"
@@ -2673,8 +2758,6 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                 
                                 # 更新订单状态为已发货
                                 try:
-                                    from common.services.order_service import OrderService
-                                    from common.db.session import async_session_maker
                                     async with async_session_maker() as db_session:
                                         order_service = OrderService(db_session)
                                         # 确认发货成功但不发送卡券，记录发货方式为"自动发货"，内容为空
@@ -2683,7 +2766,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                                             status="shipped",
                                             delivery_method="auto",
                                             delivery_content="订单已确认发货（闲鱼平台已发货）",
-                                            buyer_fish_nick=local_buyer_fish_nick,
+                                            buyer_fish_nick=self._current_buyer_fish_nick,
                                         )
                                     logger.info(f"【{self.cookie_id}】订单 {order_id} 状态已更新为已发货")
                                 except Exception as e:
@@ -2753,14 +2836,44 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 delivery_content = None
                 text_content = None  # 文字内容
 
+                if card_source in ('dock_l1', 'dock_l2') and rule['card_type'] != 'data':
+                    try:
+                        async with async_session_maker() as session:
+                            await load_authorized_delivery_card(
+                                session, item_id, spec_name, spec_value, user_id=self.parent.user_id,
+                                card_id=binding.card_id, expected_binding=(card_source, dock_record_id),
+                                expected_mode=(rule['card_type'], use_no_logistics_form),
+                            )
+                    except CardAccessError as error:
+                        self._last_delivery_fail_reason = str(error)
+                        return {"content": None, "delivery_configuration_changed": True,
+                                "early_break_reason": self._last_delivery_fail_reason,
+                                "platform_shipping_confirmed": platform_shipping_confirmed}
+
                 # 根据卡券类型处理发货内容
                 if rule['card_type'] == 'api':
                     # API类型：调用API获取内容，传入订单和商品信息用于动态参数替换
-                    text_content = await self._get_api_card_content(rule, order_id, item_id, send_user_id, spec_name, spec_value, chat_id=chat_id, send_user_name=send_user_name)
-                    if text_content is None:
-                        self._last_delivery_fail_reason = f"获取API卡券内容失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}"
-                        logger.warning(self._last_delivery_fail_reason)
-                        return None
+                    try:
+                        text_content = await self._get_api_card_content(
+                            rule, order_id, item_id, send_user_id, spec_name, spec_value,
+                            chat_id=chat_id, send_user_name=send_user_name,
+                            before_request=partial(
+                                require_order_dock_delivery, order_id, self.cookie_id, self.parent.user_id, item_id,
+                                binding=binding,
+                            ) if card_source in ('dock_l1', 'dock_l2') else None,
+                        )
+                    except DockDeliveryBlocked as error:
+                        return {"content": None, "delivery_configuration_changed": True,
+                                "early_break_reason": str(error), "platform_shipping_confirmed": platform_shipping_confirmed}
+                    except CardApiError as error:
+                        self._last_delivery_fail_reason = str(error)
+                        logger.opt(exception=error).error("API取卡中断：order_id={} card_id={}", order_id, rule['card_id'])
+                        configuration_changed = isinstance(error, CardApiConfigurationError)
+                        return {
+                            "content": None, "delivery_configuration_changed": configuration_changed,
+                            "api_fetch_failed": not configuration_changed, "early_break_reason": str(error),
+                            "platform_shipping_confirmed": platform_shipping_confirmed,
+                        }
 
                 elif rule['card_type'] == 'yifan_api':
                     # 亦凡卡劵API类型：调用亦凡API获取内容
@@ -2777,9 +2890,17 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 elif rule['card_type'] == 'data':
                     # 批量数据类型：获取并消费第一条数据
                     try:
-                        text_content = db_manager.consume_batch_data(rule['card_id'])
+                        if card_source in ('dock_l1', 'dock_l2'):
+                            async with async_session_maker() as session:
+                                text_content = await consume_authorized_dock_data(
+                                    session, item_id, spec_name, spec_value, user_id=self.parent.user_id,
+                                    card_id=binding.card_id, expected_binding=(card_source, dock_record_id),
+                                    expected_mode=("data", use_no_logistics_form),
+                                )
+                        else:
+                            text_content = db_manager.consume_batch_data(rule['card_id'])
                     except Exception as error:
-                        self._last_delivery_fail_reason = str(error) if isinstance(error, CardConsumptionConfigurationError) else f"消费卡券失败，已停止后续发货：{error}"
+                        self._last_delivery_fail_reason = str(error) if isinstance(error, (CardAccessError, CardConsumptionConfigurationError)) else f"消费卡券失败，已停止后续发货：{error}"
                         logger.opt(exception=error).error("消费卡券中断: order_id={}, card_id={}", order_id, rule['card_id'])
                         return {"content": None, "delivery_configuration_changed": True,
                                 "early_break_reason": self._last_delivery_fail_reason,
@@ -2874,13 +2995,15 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
 
                 if delivery_content:
                     # 增加发货次数统计
-                    db_manager.increment_delivery_count(rule['card_id'])
-                    logger.info(f"自动发货成功: 卡券ID={rule['card_id']}, 内容长度={len(delivery_content)}")
+                    if card_source == 'own':
+                        db_manager.increment_delivery_count(rule['card_id'])
+                    logger.info(f"自动发货内容已生成: 卡券ID={rule['card_id']}, 内容长度={len(delivery_content)}")
                     
                     # 如果是对接卡券，创建代理订单记录
                     card_source = card.get('card_source', 'own')
                     return {
                         'content': delivery_content,
+                        'delivery_selection': selection,
                         'platform_shipping_confirmed': platform_shipping_confirmed,
                         'skipped_only_send_card': skipped_only_send_card,
                         'form_only_delivered': use_no_logistics_form,
@@ -2903,11 +3026,12 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
 
     # ==================== 对接卡券发货校验 ====================
 
-    async def _validate_dock_delivery(self, order_id: str, card: dict) -> bool:
+    async def _validate_dock_delivery(self, order_id: str, card: dict, *, item_id: str | None = None) -> bool:
         """
         校验对接卡券是否允许发货
         
         校验规则：
+        0. 实际对接记录与每一级对接码绑定均仍有效
         1. 订单售价 >= 卡券最低售价（min_price）
         2. 订单售价 >= 手续费 + 各级代理成本
         3. 代理余额是否足够支付卡券成本（+手续费，若由分销商承担）
@@ -2915,6 +3039,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
         Args:
             order_id: 订单号
             card: 卡券字典（含 card_source, dock_record_id, id 等）
+            item_id: 实际发货商品，可用于补充验证当前卡券关联。
             
         Returns:
             True=允许发货, False=不允许
@@ -2922,16 +3047,15 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
         card_source = card.get('card_source', 'own')
         dock_record_id = card.get('dock_record_id')
         
-        # 自有卡券不需要校验
-        if card_source == 'own' or not dock_record_id:
+        # 自有卡券不需要校验；代销卡券缺少对接记录不能放行。
+        if card_source == 'own' and not dock_record_id:
             return True
         
         try:
             async with async_session_maker() as session:
-                await CardAccess(session).validate_bindings(self.parent.user_id, [{
-                    'card_id': card.get('id'), 'source': card_source,
-                    'dock_record_id': dock_record_id,
-                }])
+                await require_delivery_dock_codes(
+                    session, self.parent.user_id, delivery_card_binding(card), item_id=item_id,
+                )
                 # 获取订单售价
                 sale_price_str = '0.00'
                 try:
@@ -3111,6 +3235,10 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 )
                 return True
                 
+        except CardAccessError as e:
+            self._last_delivery_fail_reason = str(e)
+            logger.warning("代销发货校验未通过：订单={}，原因={}", order_id, e)
+            return False
         except (InvalidOperation, ValueError) as e:
             self._last_delivery_fail_reason = f"对接卡券校验失败-金额解析异常: {str(e)}"
             logger.error(f"校验-金额解析异常: {self._safe_str(e)}")
@@ -3345,104 +3473,21 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
 
     # ==================== API卡券获取 ====================
 
-    async def _get_api_card_content(self, rule, order_id=None, item_id=None, buyer_id=None, spec_name=None, spec_value=None, retry_count=0, chat_id=None, send_user_name=None):
-        """调用API获取卡券内容，支持动态参数替换和重试机制"""
-        max_retries = 4
+    async def _get_api_card_content(
+        self, rule, order_id=None, item_id=None, buyer_id=None, spec_name=None, spec_value=None,
+        *, chat_id=None, send_user_name=None, before_request=None,
+    ) -> str:
+        """用订单、商品和买家上下文请求 API 卡券；失败向发货流程传递 CardApiError。"""
+        config = parse_card_api_config(rule.get('api_config') or rule.get('card_api_config'))
 
-        if retry_count >= max_retries:
-            logger.error(f"API调用失败，已达到最大重试次数({max_retries})")
-            return None
+        async def render_body(body: CardApiBody) -> CardApiBody:
+            """替换外部卡券接口 JSON 请求体中的闲鱼订单变量。"""
+            return await self._replace_api_dynamic_params(
+                body, order_id, item_id, buyer_id, spec_name, spec_value,
+                chat_id=chat_id, send_user_name=send_user_name,
+            )
 
-        try:
-            # 兼容两种字段名: api_config 和 card_api_config
-            api_config = rule.get('api_config') or rule.get('card_api_config')
-            if not api_config:
-                logger.error(f"API配置为空，规则ID: {rule.get('id')}, 卡券名称: {rule.get('card_name')}")
-                logger.warning(f"规则详情: {rule}")
-                return None
-
-            # 解析API配置
-            if isinstance(api_config, str):
-                api_config = json.loads(api_config)
-
-            url = api_config.get('url')
-            method = api_config.get('method', 'GET').upper()
-            timeout = api_config.get('timeout', 10)
-            headers = api_config.get('headers', '{}')
-            params = api_config.get('params', '{}')
-            response_field = api_config.get('response_field') or api_config.get('responseField')
-
-            # 解析headers和params
-            if isinstance(headers, str):
-                headers = json.loads(headers)
-            if isinstance(params, str):
-                params = json.loads(params)
-
-            # 如果是POST请求且没有指定Content-Type，则默认设为application/json
-            if method == 'POST' and isinstance(headers, dict):
-                has_content_type = any(k.lower() == 'content-type' for k in headers.keys())
-                if not has_content_type:
-                    headers['Content-Type'] = 'application/json'
-
-            # 如果是POST请求且有动态参数，进行参数替换
-            if method == 'POST' and params:
-                params = await self._replace_api_dynamic_params(params, order_id, item_id, buyer_id, spec_name, spec_value, chat_id=chat_id, send_user_name=send_user_name)
-
-            retry_info = f" (重试 {retry_count + 1}/{max_retries})" if retry_count > 0 else ""
-            logger.info(f"调用API获取卡券: {method} {url}{retry_info}")
-            if method == 'POST' and params:
-                logger.warning(f"POST请求参数: {json.dumps(params, ensure_ascii=False)}")
-
-            # 发起HTTP请求
-            timeout_obj = aiohttp.ClientTimeout(total=timeout)
-
-            # 使用临时的纯净 ClientSession，避免共用闲鱼 session 导致敏感 Cookie 泄露或 Headers 冲突（如 Content-Type 冲突返回 415）
-            async with aiohttp.ClientSession() as http_session:
-                if method == 'GET':
-                    async with http_session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
-                        status_code = response.status
-                        response_text = await response.text()
-                elif method == 'POST':
-                    async with http_session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
-                        status_code = response.status
-                        response_text = await response.text()
-                else:
-                    logger.error(f"不支持的HTTP方法: {method}")
-                    return None
-
-            if status_code == 200:
-                content = extract_card_api_response_content(response_text, response_field)
-                logger.info(f"API调用成功，返回内容长度: {len(content)}")
-                return content
-            else:
-                logger.warning(f"API调用失败: {status_code} - {response_text[:200]}...")
-
-                # 如果是服务器错误(5xx)或请求超时，进行重试
-                if status_code >= 500 or status_code == 408:
-                    if retry_count < max_retries - 1:
-                        wait_time = (retry_count + 1) * 2  # 递增等待时间: 2s, 4s, 6s
-                        logger.info(f"等待 {wait_time} 秒后重试...")
-                        await asyncio.sleep(wait_time)
-                        return await self._get_api_card_content(rule, order_id, item_id, buyer_id, spec_name, spec_value, retry_count + 1, chat_id=chat_id, send_user_name=send_user_name)
-
-                return None
-
-        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-            logger.warning(f"API调用网络异常: {self._safe_str(e)}")
-
-            # 网络异常也进行重试
-            if retry_count < max_retries - 1:
-                wait_time = (retry_count + 1) * 2  # 递增等待时间
-                logger.info(f"等待 {wait_time} 秒后重试...")
-                await asyncio.sleep(wait_time)
-                return await self._get_api_card_content(rule, order_id, item_id, buyer_id, spec_name, spec_value, retry_count + 1, chat_id=chat_id, send_user_name=send_user_name)
-            else:
-                logger.error(f"API调用网络异常，已达到最大重试次数: {self._safe_str(e)}")
-                return None
-
-        except Exception as e:
-            logger.error(f"API调用异常: {self._safe_str(e)}")
-            return None
+        return await request_api_card_content(config, render_body=render_body, before_request=before_request)
 
 
     # ==================== 亦凡API卡券获取（委托给YifanApiHandler） ====================
@@ -3464,7 +3509,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
     async def _replace_api_dynamic_params(self, params, order_id=None, item_id=None, buyer_id=None, spec_name=None, spec_value=None, chat_id=None, send_user_name=None):
         """替换API请求参数中的动态参数"""
         try:
-            if not params or not isinstance(params, dict):
+            if not params:
                 return params
 
             # 获取订单和商品信息
@@ -3550,21 +3595,14 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
             # 递归替换参数
             replaced_params = recursive_replace_params(params, param_mapping)
 
-            # 记录替换的参数
-            replaced_keys = []
-            for key, value in replaced_params.items():
-                if isinstance(value, str) and '{' in str(params.get(key, '')):
-                    replaced_keys.append(key)
-
-            if replaced_keys:
-                logger.info(f"API动态参数替换完成，替换的参数: {replaced_keys}")
-                logger.warning(f"参数映射: {param_mapping}")
+            if replaced_params != params:
+                logger.info(f"API动态参数替换完成，参数映射: {param_mapping}")
 
             return replaced_params
 
         except Exception as e:
-            logger.error(f"替换API动态参数失败: {self._safe_str(e)}")
-            return params
+            logger.exception(f"替换API动态参数失败: {self._safe_str(e)}")
+            raise CardApiError("API卡券动态参数替换失败，请检查卡券配置") from e
 
     # ==================== 买家信用/评价检查 ====================
 

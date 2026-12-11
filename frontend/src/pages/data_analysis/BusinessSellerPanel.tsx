@@ -25,6 +25,7 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
   const [refreshing, setRefreshing] = useState(false)
   const [data, setData] = useState<{ key: string; summaries: Record<number, BusinessSeller['summary']> }>()
   const layout = metricLayout ?? (accounts.length >= 6 ? 'stacked' : 'bars')
+  const metric = SELLER_METRICS.find((item) => item.name === metricName) ?? SELLER_METRICS[0]
   const group = SELLER_METRIC_GROUPS.find((item) => item.metrics.includes(metricName)) ?? SELLER_METRIC_GROUPS[0]
   const groupMetrics = useMemo(() => SELLER_METRICS.filter((item) => group.metrics.includes(item.name)), [group])
   const { type, start, end } = dates
@@ -104,17 +105,16 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
   const { series, graphWithGaps } = useMemo(() => {
     const days = new Map<string, TrendDay>()
     const series = selected.filter(({ id }) => {
+      const key = trendKey(id, metricName)
       let hasValues = false
       for (const point of summaries[id]?.graphDataList ?? []) {
         if (typeof point.ds !== 'string') continue
         const date = chartDate(point.ds)
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
         const row = days.get(date) ?? { date }
-        for (const name of group.metrics) {
-          const value = metricValue(point[name])
-          row[trendKey(id, name)] = value
-          hasValues ||= value !== null
-        }
+        const value = metricValue(point[metricName])
+        row[key] = value
+        hasValues ||= value !== null
         days.set(date, row)
       }
       return hasValues
@@ -127,7 +127,7 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
       return [row, { date: new Date(day + 86_400_000).toISOString().slice(0, 10) }]
     })
     return { series, graphWithGaps }
-  }, [group, selected, summaries])
+  }, [metricName, selected, summaries])
 
   return (
     <section aria-labelledby="seller-overview-heading" className={overviewPanelStyle}>
@@ -175,7 +175,7 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
               ))}
             </div>
           </section>
-          <SellerTrendChart group={group} metrics={groupMetrics} metric={metricName} series={series}
+          <SellerTrendChart group={group} metrics={groupMetrics} metric={metric} series={series}
             data={graphWithGaps} pending={pending > 0} onMetricChange={setMetricName} />
         </div>
       )}

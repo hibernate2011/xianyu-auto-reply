@@ -80,17 +80,10 @@ export const SellerMetricCard = memo(function SellerMetricCard({ metric, stats, 
   )
 })
 
-const linePatterns = [undefined, '7 4', '2 4']
-const legendPatterns = [
-  'currentColor',
-  'repeating-linear-gradient(to right, currentColor 0 6px, transparent 6px 9px)',
-  'repeating-linear-gradient(to right, currentColor 0 2px, transparent 2px 5px)',
-]
-
 export function SellerTrendChart({ group, metrics, metric, series, data, pending, onMetricChange }: {
   group: typeof SELLER_METRIC_GROUPS[number]
   metrics: SellerMetric[]
-  metric: string
+  metric: SellerMetric
   series: OverviewAccount[]
   data: TrendDay[]
   pending: boolean
@@ -134,13 +127,12 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
           ))}
         </div>
       </header>
-      <div role="group" aria-label="趋势图指标线型" className="flex flex-wrap gap-1.5 border-b border-slate-100 px-3 py-2 dark:border-slate-800">
-        {metrics.map(({ name, label }, index) => (
-          <button key={name} type="button" onClick={() => onMetricChange(name)} aria-pressed={metric === name}
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] ${metric === name
+      <div role="group" aria-label="趋势图指标" className="flex flex-wrap gap-1.5 border-b border-slate-100 px-3 py-2 dark:border-slate-800">
+        {metrics.map(({ name, label }) => (
+          <button key={name} type="button" onClick={() => onMetricChange(name)} aria-pressed={metric.name === name}
+            className={`rounded-md border px-2 py-1 text-[11px] ${metric.name === name
               ? 'border-slate-300 bg-slate-100 font-semibold dark:border-slate-600 dark:bg-slate-800'
               : 'border-transparent text-slate-500 hover:border-slate-200 dark:text-slate-400 dark:hover:border-slate-700'}`}>
-            <span aria-hidden="true" className="h-0.5 w-4 rounded-full" style={{ background: legendPatterns[index] }} />
             {label}
           </button>
         ))}
@@ -168,7 +160,7 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
                             <thead className="text-slate-500 dark:text-slate-400">
                               <tr>
                                 <th scope="col" className="pr-2 text-left font-medium">账号</th>
-                                {metrics.map((item) => <th key={item.name} scope="col" title={item.label} className="pl-2 font-medium">{item.label.replace(/^商品/, '')}</th>)}
+                                <th scope="col" className="pl-2 font-medium">{metric.label}</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -180,9 +172,7 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
                                       <span className="max-w-20 truncate">{account.name}</span>
                                     </span>
                                   </th>
-                                  {metrics.map((item) => (
-                                    <td key={item.name} className="pl-2 font-medium tabular-nums">{formatValue(metricValue(row[trendKey(account.id, item.name)]), item.money)}</td>
-                                  ))}
+                                  <td className="pl-2 font-medium tabular-nums">{formatValue(metricValue(row[trendKey(account.id, metric.name)]), metric.money)}</td>
                                 </tr>
                               ))}
                             </tbody>
@@ -190,18 +180,16 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
                         </div>
                       )
                     }} />
-                  {series.flatMap((account) => metrics.map((item, index) => {
-                    const key = trendKey(account.id, item.name)
-                    const preferred = metric === item.name
+                  {series.map((account) => {
+                    const key = trendKey(account.id, metric.name)
                     const dimmed = active !== null && active !== account.id
                     return (
-                      <Line key={key} dataKey={key} name={`${account.name} · ${item.label}`} type="monotone"
-                        stroke={account.color} strokeWidth={preferred ? 2.5 : 1.7} strokeDasharray={linePatterns[index]}
-                        opacity={dimmed ? 0.24 : preferred ? 1 : 0.62}
-                        dot={preferred && series.length < 5 && data.length < 12 ? { r: 2.5, fill: 'var(--business-chart-dot)', strokeWidth: 1.5 } : false}
+                      <Line key={key} dataKey={key} name={`${account.name} · ${metric.label}`} type="monotone"
+                        stroke={account.color} strokeWidth={2.5} opacity={dimmed ? 0.24 : 1}
+                        dot={series.length < 5 && data.length < 12 ? { r: 2.5, fill: 'var(--business-chart-dot)', strokeWidth: 1.5 } : false}
                         activeDot={{ r: 3.5, stroke: 'var(--business-chart-dot)', strokeWidth: 1.5 }} isAnimationActive={false} />
                     )
-                  }))}
+                  })}
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -221,7 +209,7 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
             ))}
           </div>
         </>
-      ) : <p className="m-auto px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400">{pending ? '正在加载趋势…' : '所选账号暂无此类指标的趋势数据'}</p>}
+      ) : <p className="m-auto px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400">{pending ? '正在加载趋势…' : '所选账号暂无该指标的趋势数据'}</p>}
     </section>
   )
 }

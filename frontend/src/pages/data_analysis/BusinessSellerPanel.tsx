@@ -15,8 +15,6 @@ function chartDate(value: string) {
 
 export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] }) {
   const cache = getBusinessOverviewCache()
-  const selection = useAccountSelection(accounts)
-  const { selected } = selection
   const [dates, setDates] = useState(DEFAULT_DATES)
   const [metricName, setMetricName] = useState(SELLER_METRICS[0].name)
   const [metricLayout, setMetricLayout] = useState<MetricLayout>()
@@ -24,7 +22,6 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
   const handledRefresh = useRef(0)
   const [refreshing, setRefreshing] = useState(false)
   const [data, setData] = useState<{ key: string; summaries: Record<number, BusinessSeller['summary']> }>()
-  const layout = metricLayout ?? (accounts.length >= 6 ? 'stacked' : 'bars')
   const metric = SELLER_METRICS.find((item) => item.name === metricName) ?? SELLER_METRICS[0]
   const group = SELLER_METRIC_GROUPS.find((item) => item.metrics.includes(metricName)) ?? SELLER_METRIC_GROUPS[0]
   const groupMetrics = useMemo(() => SELLER_METRICS.filter((item) => group.metrics.includes(item.name)), [group])
@@ -46,6 +43,13 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
     return snapshot
   }, [accountIds, cache, dateKey])
   const summaries = data?.key === queryKey ? data.summaries : cached
+  const unavailable = useMemo(() => accounts.filter(({ id }) => summaries[id] === null), [accounts, summaries])
+  const disabledIds = useMemo(() => new Set(unavailable.map(({ id }) => id)), [unavailable])
+  const selection = useAccountSelection(accounts, disabledIds)
+  const { selected, selectableCount } = selection
+  const chartAccounts = useMemo(() => selected.filter(({ id }) => summaries[id] != null), [selected, summaries])
+  const pending = selected.length - chartAccounts.length
+  const layout = metricLayout ?? (selectableCount >= 6 ? 'stacked' : 'bars')
 
   useEffect(() => {
     let active = true
@@ -77,11 +81,8 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
     return () => { active = false }
   }, [accountIds, cache, dateKey, filter, queryKey, refresh])
 
-  const successful = selected.filter(({ id }) => summaries[id] != null).length
-  const pending = selected.filter(({ id }) => summaries[id] === undefined).length
-  const unavailable = selected.filter(({ id }) => summaries[id] === null)
   const metricStats = useMemo(() => {
-    const byAccount = selected.map(({ id }) => {
+    const byAccount = chartAccounts.map(({ id }) => {
       const values = new Map<string, number | null>()
       for (const item of summaries[id]?.bannerDataList ?? []) {
         if (!values.has(item.name)) values.set(item.name, metricValue(item.data))
@@ -101,10 +102,10 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
       }
       return { values, count, total: count ? sum : null, maximum }
     })
-  }, [selected, summaries])
+  }, [chartAccounts, summaries])
   const { series, graphWithGaps } = useMemo(() => {
     const days = new Map<string, TrendDay>()
-    const series = selected.filter(({ id }) => {
+    const series = chartAccounts.filter(({ id }) => {
       const key = trendKey(id, metricName)
       let hasValues = false
       for (const point of summaries[id]?.graphDataList ?? []) {
@@ -127,12 +128,18 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
       return [row, { date: new Date(day + 86_400_000).toISOString().slice(0, 10) }]
     })
     return { series, graphWithGaps }
-  }, [metricName, selected, summaries])
+  }, [chartAccounts, metricName, summaries])
+
+  const emptyMessage = !selectableCount ? '当前暂无可获取经营数据的账号' :
+    pending > 0 ? '正在获取经营数据…' : '请选择要查看的账号'
 
   return (
     <section aria-labelledby="seller-overview-heading" className={overviewPanelStyle}>
       <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
-        <OverviewSectionTitle id="seller-overview-heading" title="经营数据" icon={Activity} tone="blue" />
+        <div>
+          <OverviewSectionTitle id="seller-overview-heading" title="经营数据" icon={Activity} tone="blue" />
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">只有开通鱼小铺的账号才能获取经营数据。</p>
+        </div>
         <div className="flex items-start gap-2">
           <OverviewDatePicker label="经营数据日期" value={dates} onChange={setDates} />
           <button type="button" aria-label="刷新经营数据" title="刷新经营数据" onClick={() => setRefresh((n) => n + 1)} disabled={refreshing} data-overview-export-ignore
@@ -142,19 +149,18 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
         </div>
       </header>
       <AccountLabels accounts={accounts} selection={selection} />
-      {selected.length > 0 && successful < selected.length && (
+      {(pending > 0 || unavailable.length > 0) && (
         <p role="status" className="mb-3 break-words rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:bg-slate-800/70 dark:text-slate-300">
-          已获取 {successful}/{selected.length} 个账号
-          {pending > 0 && ` · ${pending} 个加载中`}
+          {pending > 0 && `已获取 ${chartAccounts.length}/${selected.length} 个已选账号 · ${pending} 个加载中`}
           {unavailable.length > 0 && (
-            <span title={unavailable.map(({ name }) => name).join('、')} className="text-amber-700 dark:text-amber-300">
-              { ` · ${unavailable.length} 个暂不可用：${unavailable.map(({ name }) => name).join('、')}` }
+            <span className="text-amber-700 dark:text-amber-300">
+              {pending > 0 && ' · '}{unavailable.length} 个账号经营数据暂不可用（{unavailable.map(({ name }) => name).join('、')}）
             </span>
           )}
         </p>
       )}
-      {!selected.length ? (
-        <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 py-16 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-800/35 dark:text-slate-400">请选择要查看的账号</p>
+      {!chartAccounts.length ? (
+        <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 py-16 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-800/35 dark:text-slate-400">{emptyMessage}</p>
       ) : (
         <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
           <section aria-labelledby="business-seller-distribution-heading"
@@ -170,7 +176,7 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
             </header>
             <div className="grid grid-cols-2 gap-2 p-2.5">
               {SELLER_METRICS.map((item, index) => (
-                <SellerMetricCard key={item.name} metric={item} stats={metricStats[index]} accounts={selected}
+                <SellerMetricCard key={item.name} metric={item} stats={metricStats[index]} accounts={chartAccounts}
                   layout={layout} active={metricName === item.name} onSelect={setMetricName} />
               ))}
             </div>

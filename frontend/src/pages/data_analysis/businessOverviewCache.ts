@@ -32,8 +32,9 @@ class OverviewCache<T> {
     if (!refresh && cached !== undefined) return Promise.resolve(cached)
 
     const promise = Promise.resolve().then(fetch).then((value) => {
-      if (this.requests.get(key)?.promise === promise && cacheValue(value)) {
+      if (this.requests.get(key)?.promise === promise) {
         this.values.delete(key)
+        if (!cacheValue(value)) return value
         if (this.values.size >= this.limit) {
           const oldest = this.values.keys().next().value
           if (oldest !== undefined) this.values.delete(oldest)
@@ -72,13 +73,14 @@ function createBusinessOverviewCache(controller: AbortController) {
     async loadSellers(ids: number[], filter: SellerDateFilter, dateKey: string, refresh: boolean) {
       const keys = ids.map((id) => ({ id, key: `${dateKey}:${id}` }))
       const missing = keys.filter(({ key }) => sellers.needsLoad(key, refresh)).map(({ id }) => id)
-      let batch: Promise<Map<number, AccountSummary>> | undefined
+      let batch: Promise<Map<number, AccountSummary> | null> | undefined
       return Promise.all(keys.map(async ({ id, key }) => {
         const summary = await sellers.load(key, async () => {
           batch ??= getBusinessSellers(missing, filter, controller.signal, refresh)
             .then((rows) => new Map(rows.map((row) => [row.account_pk, row.summary])))
-          return (await batch).get(id) ?? null
-        }, refresh, (value) => value !== null).catch(() => null)
+            .catch(() => null)
+          return (await batch)?.get(id) ?? null
+        }, refresh, (value) => value !== null)
         return { account_pk: id, summary }
       }))
     },

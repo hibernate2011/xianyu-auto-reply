@@ -7,16 +7,21 @@ export interface OverviewAccount extends BusinessAccount {
   color: string
 }
 
-export function useAccountSelection(accounts: OverviewAccount[]) {
+export function useAccountSelection(accounts: OverviewAccount[], disabledIds?: ReadonlySet<number>) {
   const [hiddenIds, setHiddenIds] = useState<Set<number>>(() => new Set())
-  const selected = useMemo(() => accounts.filter((account) => !hiddenIds.has(account.id)), [accounts, hiddenIds])
-  const toggle = (id: number) => setHiddenIds((previous) => {
-    const next = new Set(previous)
-    if (next.has(id)) next.delete(id)
-    else next.add(id)
-    return next
-  })
-  return { selected, hiddenIds, toggle, selectAll: () => setHiddenIds(new Set()) }
+  const selectable = useMemo(() => accounts.filter(({ id }) => !disabledIds?.has(id)), [accounts, disabledIds])
+  const selected = useMemo(() => selectable.filter(({ id }) => !hiddenIds.has(id)), [selectable, hiddenIds])
+  const toggle = (id: number) => {
+    if (disabledIds?.has(id)) return
+    setHiddenIds((previous) => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+  const selectAll = () => setHiddenIds((previous) => new Set([...previous].filter((id) => disabledIds?.has(id))))
+  return { selected, selectableCount: selectable.length, hiddenIds, disabledIds, toggle, selectAll }
 }
 
 export function AccountLabels({ accounts, selection }: {
@@ -33,8 +38,8 @@ export function AccountLabels({ accounts, selection }: {
     <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-200/80 bg-slate-50/60 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs">
         <span className="font-semibold">账号</span>
-        <span className="tabular-nums text-slate-500 dark:text-slate-400">已选 {selection.selected.length}/{accounts.length}</span>
-        {selection.selected.length !== accounts.length && (
+        <span className="tabular-nums text-slate-500 dark:text-slate-400">已选 {selection.selected.length}/{selection.selectableCount}</span>
+        {selection.selected.length < selection.selectableCount && (
           <button type="button" onClick={selection.selectAll} className="font-medium text-blue-600 hover:underline dark:text-blue-400">全选</button>
         )}
         {accounts.length > 8 && (
@@ -47,12 +52,15 @@ export function AccountLabels({ accounts, selection }: {
       </div>
       <div className="flex min-w-0 flex-wrap items-start gap-1.5">
         {matches.map((account) => {
-          const active = !selection.hiddenIds.has(account.id)
+          const disabled = selection.disabledIds?.has(account.id)
+          const active = !disabled && !selection.hiddenIds.has(account.id)
           return (
-            <button type="button" key={account.id} aria-pressed={active} title={account.account_id} onClick={() => selection.toggle(account.id)}
-              className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-blue-500 ${active
+            <button type="button" key={account.id} aria-pressed={active} disabled={disabled}
+              title={disabled ? `${account.account_id} · 经营数据暂不可用` : account.account_id}
+              onClick={() => selection.toggle(account.id)}
+              className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-50 ${active
                 ? 'border-slate-200 bg-white text-slate-700 shadow-sm hover:border-blue-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-blue-600'
-                : 'border-dashed border-slate-200 text-slate-500 hover:border-slate-400 dark:border-slate-700 dark:text-slate-400'}`}>
+                : 'border-dashed border-slate-200 text-slate-500 enabled:hover:border-slate-400 dark:border-slate-700 dark:text-slate-400'}`}>
               <span className="inline-grid size-3.5 shrink-0 place-items-center rounded-full" style={{ backgroundColor: active ? account.color : 'transparent', border: `1px solid ${account.color}` }}>
                 {active && <Check size={10} strokeWidth={3} className="text-white" />}
               </span>

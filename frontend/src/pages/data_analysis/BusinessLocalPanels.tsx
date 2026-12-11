@@ -77,7 +77,7 @@ export function BusinessProductsPanel({ accounts, refresh }: { accounts: Overvie
         <div className="grid gap-3">
           <div className="min-w-0 rounded-xl border border-slate-200 bg-gradient-to-br from-teal-50/70 to-white px-3.5 py-3 dark:border-slate-700 dark:from-teal-950/25 dark:to-slate-900">
             <div className="flex flex-wrap items-baseline justify-between gap-1">
-              <h3 className="text-sm font-semibold">当前已收录商品</h3>
+              <h3 className="text-sm font-semibold">当前在售商品</h3>
               <p className="text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
                 {number.format(itemTotal)} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">件</span>
               </p>

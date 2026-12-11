@@ -83,6 +83,7 @@ export const mainNavItems: NavEntry[] = [
     icon: BarChart3,
     label: '数据分析',
     children: [
+      { key: 'business-overview', icon: Store, label: '经营总览', path: '/data-analysis/business-overview' },
       { key: 'data-overview', icon: LineChart, label: '数据总览', path: '/data-analysis/overview' },
     ],
   },

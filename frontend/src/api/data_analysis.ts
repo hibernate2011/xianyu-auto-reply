@@ -3,15 +3,73 @@
  *
  * 提供卖家数据概览接口调用
  */
-import { post } from '@/utils/request'
+import { get, post } from '@/utils/request'
 
 const DATA_ANALYSIS_PREFIX = '/api/v1/data-analysis'
+const BUSINESS_OVERVIEW = `${DATA_ANALYSIS_PREFIX}/business-overview`
+
+export interface BusinessAccount {
+  id: number
+  account_id: string
+  name: string
+  item_count: number
+  order_statuses: Record<string, number>
+}
+
+export interface BusinessSeller {
+  account_pk: number
+  summary: {
+    bannerDataList?: Array<{ name: string; data: unknown }>
+    graphDataList?: Array<Record<string, unknown>>
+  } | null
+}
+
+export interface RankedProduct {
+  account_pk: number
+  item_id: string
+  title: string | null
+  order_count: number
+}
+
+interface BusinessResponse<T> {
+  success: boolean
+  message: string | null
+  data: T | null
+}
+
+async function unwrapBusinessResponse<T>(request: Promise<BusinessResponse<T>>): Promise<T> {
+  const result = await request
+  if (!result.success || result.data === null) throw new Error(result.message || '获取经营总览失败')
+  return result.data
+}
+
+export const getBusinessAccounts = (signal: AbortSignal, refresh = false) =>
+  unwrapBusinessResponse(get<BusinessResponse<BusinessAccount[]>>(BUSINESS_OVERVIEW, {
+    signal, params: refresh ? { refresh } : undefined,
+  }))
+
+export const getBusinessSellers = (
+  accountIds: number[], dates: SellerDateFilter, signal: AbortSignal, refresh = false,
+) =>
+  unwrapBusinessResponse(post<BusinessResponse<BusinessSeller[]>>(
+    `${BUSINESS_OVERVIEW}/seller`, { account_ids: accountIds, ...dates, refresh }, { signal },
+  ))
+
+export const getBusinessProducts = (
+  accountIds: number[] | null, startDate: string, endDate: string, signal: AbortSignal, refresh = false,
+) => unwrapBusinessResponse(post<BusinessResponse<RankedProduct[]>>(
+  `${BUSINESS_OVERVIEW}/products`, { account_ids: accountIds, start_date: startDate, end_date: endDate, refresh },
+  { signal },
+))
 
 /** 卖家数据概览请求参数 */
-export interface SellerSummaryRequest {
-  account_id: number
+export interface SellerDateFilter {
   date_type: 'recent1d' | 'recent7d' | 'recent30d' | 'customDate'
   date_range?: string
+}
+
+export interface SellerSummaryRequest extends SellerDateFilter {
+  account_id: number
 }
 
 /** Banner数据项 */

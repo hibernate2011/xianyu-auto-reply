@@ -5,13 +5,19 @@
 """
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime
+from typing import Literal, Optional
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Optional
 
 from app.api import deps
+from app.services.business_overview_service import (
+    get_account_seller_summary, get_cached_local_overview, get_cached_product_ranking, scoped_accounts,
+)
 from app.services.data_analysis_service import fetch_browse_summary, fetch_seller_summary
 from common.models import User
 from common.models.xy_account import XYAccount
@@ -19,6 +25,80 @@ from common.schemas.common import ApiResponse
 from common.utils.auth_scope import resolve_owner_scope
 
 router = APIRouter(prefix="/data-analysis", tags=["数据分析"])
+
+
+class BusinessSellerRequest(BaseModel):
+    account_ids: list[int] = Field(min_length=1, max_length=6)
+    date_type: Literal["recent1d", "recent7d", "recent30d", "customDate"] = "recent7d"
+    date_range: str = ""
+    refresh: bool = False
+
+
+class ProductRankingRequest(BaseModel):
+    account_ids: list[int] | None = None
+    start_date: str = Field(min_length=10, max_length=10)
+    end_date: str = Field(min_length=10, max_length=10)
+    refresh: bool = False
+
+
+@router.get("/business-overview")
+async def business_overview(
+    refresh: bool = False,
+    current_user: User = Depends(deps.get_current_active_user),
+    db: AsyncSession = Depends(deps.get_db_session),
+) -> ApiResponse:
+    owner_id, _ = resolve_owner_scope(current_user)
+    await db.close()
+    return ApiResponse(success=True, data=await get_cached_local_overview(owner_id, refresh=refresh))
+
+
+@router.post("/business-overview/products")
+async def business_product_ranking(
+    request: ProductRankingRequest,
+    current_user: User = Depends(deps.get_current_active_user),
+    db: AsyncSession = Depends(deps.get_db_session),
+) -> ApiResponse:
+    owner_id, _ = resolve_owner_scope(current_user)
+    await db.close()
+    try:
+        data = await get_cached_product_ranking(
+            owner_id, request.account_ids, request.start_date, request.end_date, refresh=request.refresh,
+        )
+    except ValueError as exc:
+        return ApiResponse(success=False, message=str(exc), data=None)
+    return ApiResponse(success=True, data=data)
+
+
+@router.post("/business-overview/seller")
+async def business_seller_summary(
+    request: BusinessSellerRequest,
+    current_user: User = Depends(deps.get_current_active_user),
+    db: AsyncSession = Depends(deps.get_db_session),
+) -> ApiResponse:
+    date_range = ""
+    if request.date_type == "customDate":
+        try:
+            start, end = request.date_range.split("|")
+            dates = [datetime.strptime(value, "%Y%m%d").date() for value in (start, end)]
+            if any(parsed.strftime("%Y%m%d") != raw for parsed, raw in zip(dates, (start, end))):
+                raise ValueError
+            if dates[0] > dates[1]:
+                raise ValueError
+        except ValueError:
+            return ApiResponse(success=False, message="请选择有效的开始和结束日期", data=None)
+        date_range = request.date_range
+
+    owner_id, _ = resolve_owner_scope(current_user)
+    statement = scoped_accounts(select(XYAccount.id, XYAccount.cookie), owner_id)
+    accounts = (await db.execute(statement.where(XYAccount.id.in_(request.account_ids)))).all()
+    await db.close()
+    summaries = await asyncio.gather(*(
+        get_account_seller_summary(
+            account.id, account.cookie, request.date_type, date_range, refresh=request.refresh,
+        )
+        for account in accounts
+    ))
+    return ApiResponse(success=True, data=summaries)
 
 
 class SellerSummaryRequest(BaseModel):

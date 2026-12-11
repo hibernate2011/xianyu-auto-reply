@@ -26,6 +26,7 @@ const Home = React.lazy(() => import('@/pages/home/Home').then(m => ({ default: 
 const SelfUnblock = React.lazy(() => import('@/pages/home/SelfUnblock').then(m => ({ default: m.SelfUnblock })))
 const OnlineInstall = React.lazy(() => import('@/pages/online-install/OnlineInstall').then(m => ({ default: m.OnlineInstall })))
 const DataOverview = React.lazy(() => import('@/pages/data_analysis/DataOverview').then(m => ({ default: m.DataOverview })))
+const BusinessOverview = React.lazy(() => import('@/pages/data_analysis/BusinessOverview').then(m => ({ default: m.BusinessOverview })))
 const Accounts = React.lazy(() => import('@/pages/accounts/Accounts').then(m => ({ default: m.Accounts })))
 const Items = React.lazy(() => import('@/pages/items/Items').then(m => ({ default: m.Items })))
 const Orders = React.lazy(() => import('@/pages/orders/Orders').then(m => ({ default: m.Orders })))
@@ -353,6 +354,7 @@ function App() {
           >
             <Route path="dashboard" element={<Dashboard />} />
             <Route path="data-analysis/overview" element={<DataOverview />} />
+            <Route path="data-analysis/business-overview" element={<BusinessOverview />} />
             <Route path="accounts" element={<Accounts />} />
             <Route path="accounts/shared-scan" element={<SharedScanManager />} />
             <Route path="items" element={<Items />} />

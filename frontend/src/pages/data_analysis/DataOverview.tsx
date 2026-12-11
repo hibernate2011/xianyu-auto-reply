@@ -8,15 +8,10 @@ import { useEffect, useState, useCallback } from 'react'
 import { motion } from 'framer-motion'
 import {
   BarChart3,
-  Eye,
-  MousePointerClick,
-  ShoppingCart,
-  DollarSign,
   Users,
   TrendingUp,
   TrendingDown,
   RefreshCw,
-  Package,
 } from 'lucide-react'
 import { getAccountDetails } from '@/api/accounts'
 import {
@@ -28,6 +23,7 @@ import {
 import { useUIStore } from '@/store/uiStore'
 import type { AccountDetail } from '@/types'
 import { BrowseDistribution } from './BrowseDistribution'
+import { SELLER_DATE_TYPES as DATE_TYPE_OPTIONS, SELLER_METRICS as CORE_METRICS } from './sellerMetrics'
 import {
   LineChart,
   Line,
@@ -38,14 +34,6 @@ import {
   ResponsiveContainer,
   Legend,
 } from 'recharts'
-
-/** 时间范围选项 */
-const DATE_TYPE_OPTIONS = [
-  { value: 'recent1d', label: '近1天' },
-  { value: 'recent7d', label: '近7天' },
-  { value: 'recent30d', label: '近30天' },
-  { value: 'customDate', label: '自定义' },
-] as const
 
 type DateTypeValue = typeof DATE_TYPE_OPTIONS[number]['value']
 
@@ -83,20 +71,6 @@ const METRIC_NAME_MAP: Record<string, string> = {
   newItmCnt: '新发商品数',
   cmtItmCnt: '评价商品数',
 }
-
-/** 核心指标卡片配置（按官方顺序，两列排列） */
-const CORE_METRICS = [
-  { name: 'vstPv', icon: MousePointerClick, label: '商品访问次数' },
-  { name: 'vstUv', icon: Users, label: '商品访问人数' },
-  { name: 'showPv', icon: Eye, label: '商品曝光次数' },
-  { name: 'showUv', icon: Eye, label: '商品曝光人数' },
-  { name: 'ipv', icon: MousePointerClick, label: '商品浏览次数' },
-  { name: 'ipvUv', icon: Users, label: '商品浏览人数' },
-  { name: 'payOrdCnt', icon: ShoppingCart, label: '支付笔数' },
-  { name: 'payAmt', icon: DollarSign, label: '支付金额（元）' },
-  { name: 'rfdOrdCnt', icon: Package, label: '发起退款笔数' },
-  { name: 'rfdAmt', icon: DollarSign, label: '发起退款金额（元）' },
-]
 
 export function DataOverview() {
   const { addToast } = useUIStore()

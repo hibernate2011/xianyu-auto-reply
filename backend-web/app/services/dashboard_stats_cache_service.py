@@ -32,6 +32,7 @@ class DashboardStatsCacheService:
     _snapshot_locks: dict[str, SnapshotLock] = {}
     _snapshots: dict[str, dict[str, Any]] = {}
     _snapshot_ttl_seconds = 15
+    _max_snapshots: int | None = None
 
     @classmethod
     def _is_valid(cls, record: dict[str, Any], *, snapshot_day: date | None = None) -> bool:
@@ -45,11 +46,21 @@ class DashboardStatsCacheService:
         loader: Callable[[], Awaitable[SnapshotValue]],
         *,
         snapshot_day: date | None = None,
+        ttl_seconds: int | None = None,
+        refresh: bool = False,
     ) -> SnapshotValue:
         """按快照名称合并并发查询，使用传入的加载函数，返回独立的统计结果。"""
-        cached = cls._snapshots.get(name)
-        if cached is not None and cls._is_valid(cached, snapshot_day=snapshot_day):
-            return deepcopy(cached["value"])
+        initial_snapshot = cls._snapshots.get(name)
+
+        def usable(record: dict[str, Any] | None) -> bool:
+            # 刷新跳过请求发起时的快照，可以复用等待期间由其他请求生成的新快照。
+            return (
+                record is not None and cls._is_valid(record, snapshot_day=snapshot_day)
+                and (not refresh or record is not initial_snapshot)
+            )
+
+        if initial_snapshot is not None and usable(initial_snapshot):
+            return deepcopy(initial_snapshot["value"])
 
         cls._cleanup_expired_snapshots()
         shared_lock = cls._snapshot_locks.setdefault(name, SnapshotLock())
@@ -58,14 +69,18 @@ class DashboardStatsCacheService:
         try:
             async with shared_lock.lock:
                 cached = cls._snapshots.get(name)
-                if cached is not None and cls._is_valid(cached, snapshot_day=snapshot_day):
+                if cached is not None and usable(cached):
                     return deepcopy(cached["value"])
 
                 value = await loader()
+                loaded_at = time.monotonic()
+                cls._snapshots.pop(name, None)
+                if cls._max_snapshots is not None and len(cls._snapshots) >= cls._max_snapshots:
+                    cls._snapshots.pop(next(iter(cls._snapshots)))
                 cls._snapshots[name] = {
                     "value": deepcopy(value),
                     "snapshot_day": snapshot_day,
-                    "expires_at": time.monotonic() + cls._snapshot_ttl_seconds,
+                    "expires_at": loaded_at + (cls._snapshot_ttl_seconds if ttl_seconds is None else ttl_seconds),
                 }
                 return deepcopy(value)
         finally:

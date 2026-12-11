@@ -24,7 +24,6 @@ class WsManager {
   private statusListeners = new Set<StatusListener>();
   private serverUrl: string | null = null;
   private token: string | null = null;
-  private activeCid: string | null = null;
   private appStateSub: { remove: () => void } | null = null;
 
   constructor() {
@@ -48,23 +47,16 @@ class WsManager {
         conn.retryCount > 0;
       if (dead || stuckConnecting) {
         logger.info('WS', `前台恢复，重连: accountId=${accountId}`);
-        this.connections.delete(accountId);
+        this.disconnect(accountId);
         this.connect(accountId, 0);
       }
     }
   };
 
   configure(serverUrl: string, token: string) {
+    if (this.serverUrl !== serverUrl || this.token !== token) this.disconnectAll();
     this.serverUrl = serverUrl;
     this.token = token;
-  }
-
-  setActiveCid(cid: string | null) {
-    this.activeCid = cid;
-  }
-
-  getActiveCid() {
-    return this.activeCid;
   }
 
   onMessage(listener: MessageListener): () => void {
@@ -115,7 +107,7 @@ class WsManager {
     connection.ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-        if (data.type === 'new_message' && data.cid && data.message) {
+        if ((data.event === 'new_message' || data.type === 'new_message') && data.cid && data.message) {
           logger.debug('WS', `新消息: accountId=${accountId} cid=${data.cid}`);
           this.messageListeners.forEach((fn) =>
             fn(accountId, data.cid, data.message as ChatMessage),
@@ -199,7 +191,7 @@ class WsManager {
     } else if (!url.startsWith('ws://') && !url.startsWith('wss://')) {
       url = `ws://${url}`;
     }
-    return `${url}/api/v1/chat-new/ws/${accountId}?token=${encodeURIComponent(this.token)}`;
+    return `${url.replace(/\/$/, '')}/api/v1/chat-new/ws/${encodeURIComponent(accountId)}?token=${encodeURIComponent(this.token)}`;
   }
 
   private notifyStatus(accountId: string, connected: boolean) {

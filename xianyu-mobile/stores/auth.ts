@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import { getToken, setToken, setRefreshToken, clearTokens } from '@/lib/config';
+import { getServerUrl, getToken, setToken, setRefreshToken, clearTokens } from '@/lib/config';
+import { revokeAndroidPush } from '@/lib/androidPushBinding';
 
 export interface AuthUser {
   user_id: number;
@@ -39,7 +40,9 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   logout: async () => {
+    const [server, token] = await Promise.all([getServerUrl(), getToken()]);
     await clearTokens();
     set({ token: null, user: null });
+    await revokeAndroidPush(server, token).catch(() => undefined);
   },
 }));

@@ -4,10 +4,18 @@ import { useColorScheme } from 'react-native';
 import { StackActions } from 'expo-router/build/react-navigation/routers';
 import { colors, typography } from '@/lib/theme';
 import { MessageCircle, ClipboardList, ShoppingBag, User } from 'lucide-react-native';
+import { useInboxSync } from '@/hooks/useInboxSync';
+import { useAuthStore } from '@/stores/auth';
+import { useConfigStore } from '@/stores/config';
+import { useInboxStore } from '@/stores/inbox';
 
 export default function TabsLayout() {
   const scheme = useColorScheme();
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];
+  const server = useConfigStore((state) => state.serverUrl);
+  const token = useAuthStore((state) => state.token);
+  const unread = useInboxStore((state) => state.unreadCount);
+  useInboxSync(server, token);
 
   return (
     <Tabs
@@ -31,7 +39,8 @@ export default function TabsLayout() {
     >
       <Tabs.Screen
         name="messages"
-        options={{ title: '消息', tabBarIcon: ({ color }) => <MessageCircle size={22} stroke={color} /> }}
+        options={{ title: '消息', tabBarIcon: ({ color }) => <MessageCircle size={22} stroke={color} />,
+          tabBarBadge: unread > 99 ? '99+' : unread || undefined }}
         // 切到"消息"tab 时把内层 messages Stack 弹回根(会话列表)，避免停在某个聊天详情
         listeners={({ navigation }: { navigation: { getState: () => { routes: { name: string; state?: { key?: string } }[] }; dispatch: (a: unknown) => void } }) => ({
           tabPress: () => {

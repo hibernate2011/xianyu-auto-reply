@@ -8,7 +8,7 @@
 
 | Tab | 页面 | 截图 |
 |---|---|---|
-| 消息 | 会话列表（多账号切换 + WebSocket 实时推送 + 搜索 + 左滑已读/删除） | ![消息](docs/screenshots/messages.png) |
+| 消息 | 统一收件箱、全账号未读、账号筛选、搜索、左滑已读和安卓锁屏提醒 | |
 | 订单 | 订单管理（状态筛选 Tab + 搜索 + 左滑手动发货/拉黑/复制单号/详情） | ![订单](docs/screenshots/orders.png) |
 | 商品 | 商品监控/卡券管理/发货规则 三段 Tab + 统计卡可点跳转 | ![商品](docs/screenshots/products.png) |
 | 我的 | 用户卡片 + 9 分组菜单 38 入口 + 搜索过滤 | ![我的](docs/screenshots/mine.png) |
@@ -49,7 +49,7 @@
 | 路由 | expo-router (文件路由 + typedRoutes) | ~57.0.16 |
 | 状态管理 | zustand | ^5.0.15 |
 | API 层 | openapi-fetch + openapi-typescript | ^0.17.0 / ^7.13.0 |
-| 语言 | TypeScript strict | ~6.0.3 |
+| 语言 | TypeScript strict | ~5.9.3 |
 | 图标 | lucide-react-native | ^1.34.0 |
 | 安全存储 | expo-secure-store (token) + AsyncStorage (profile) | |
 | 实时通信 | 原生 WebSocket（指数退避重连 + AppState 前台恢复） | |
@@ -96,7 +96,7 @@ xianyu-mobile/
 
 ```bash
 cd xianyu-mobile
-npm install
+npm ci
 npx expo start --dev-client
 # 模拟器：adb reverse tcp:8081 tcp:8081
 # 真机：扫码连接 Metro
@@ -114,7 +114,9 @@ cp -r xianyu-mobile/* /path/to/xianyu-build/
 # sdk.dir=C:/Users/YourUser/AppData/Local/Android/Sdk
 
 # 3. 构建
-cd /path/to/xianyu-build/android
+cd /path/to/xianyu-build
+npm ci
+cd android
 ./gradlew assembleRelease
 
 # 4. 产物
@@ -128,9 +130,18 @@ android/app/build/outputs/apk/release/app-release.apk
 npm run sync-api
 ```
 
+### 安卓锁屏消息提醒
+
+1. 同时更新 Backend-Web 和 WebSocket 服务，先启动 Backend-Web 以创建收件箱表。新版 APP 登录后会分批导入已有会话。
+2. 在 Firebase 为 `com.xianyu.mobile` 创建 Android 应用，将该应用的 `google-services.json` 放在 `xianyu-mobile/android/app/`。将同一 Firebase 项目的 FCM V1 服务账号凭据配置到对应的 Expo 项目中。
+3. 构建 APK 前配置 `EXPO_PUBLIC_PUSH_PROJECT_ID` 为 Expo 项目 ID，或使用已通过 EAS 绑定项目的构建。若 Expo 项目启用了推送访问令牌，在 Backend-Web 环境配置 `MOBILE_EXPO_ACCESS_TOKEN`。
+4. 安装新 APK，在消息页点「开启锁屏消息提醒」并授权。使用具备 Google Play 服务的真机测试。锁屏后由另一个账号接收一条买家消息，点通知应打开对应聊天。需要支持无 Google Play 服务的机型时，须接入该机型适用的厂商推送通道。
+
+相关配置见 [Expo 推送设置](https://docs.expo.dev/push-notifications/push-notifications-setup/)和 [FCM V1 凭据](https://docs.expo.dev/push-notifications/fcm-credentials/)。
+
 ## 与后端的关系
 
-- **完全独立**：xianyu-mobile 是独立项目，对 xianyu-auto-reply 后端零修改
+- **版本配套**：统一收件箱和安卓推送依赖同版本的 Backend-Web 和 WebSocket 服务
 - **OpenAPI 契约驱动**：从后端 `/openapi.json` 自动生成 TypeScript 类型
 - **自托管**：用户在 APP 内配置自己的服务器地址，支持多 profile 切换
 - **认证兼容**：JWT Bearer Token，与后端 auth 接口完全兼容

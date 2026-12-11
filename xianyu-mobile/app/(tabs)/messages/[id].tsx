@@ -13,9 +13,10 @@ import {
   TouchableOpacity,
   Alert,
   ActivityIndicator,
+  AppState,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useLocalSearchParams } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { useColorScheme } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import {
@@ -31,7 +32,12 @@ import { BlacklistButton } from '@/components/BlacklistButton';
 import { Loading, Button, Input } from '@/components/ui';
 import { colors, spacing, typography, radius } from '@/lib/theme';
 import { wsManager } from '@/lib/ws';
+import { getInboxConversation, markInboxRead } from '@/api/wrappers/inbox';
+import { useInboxStore } from '@/stores/inbox';
+import { useAuthStore } from '@/stores/auth';
+import { useConfigStore } from '@/stores/config';
 import {
+  connectAccount,
   getMessages,
   sendMessage,
   sendImageMessage,
@@ -48,14 +54,30 @@ import {
 const RECALL_WINDOW_MS = 2 * 60 * 1000;
 
 export default function ChatDetailScreen() {
+  const route = useLocalSearchParams<ChatParams>();
+  return <ChatDetail key={JSON.stringify([route.account_id, route.id])} {...route} />;
+}
+
+type ChatParams = { id: string; account_id: string; name?: string; buyer_id?: string; account_name?: string };
+
+function mergeMessages(left: ChatMessage[], right: ChatMessage[]) {
+  const merged = new Map<string, ChatMessage>();
+  for (const message of [...left, ...right]) {
+    const key = message.messageId || JSON.stringify([message.time, message.senderId, message.text, message.images]);
+    merged.set(key, message.messageId ? message : { ...message, messageId: key });
+  }
+  return [...merged.values()].sort((a, b) => a.time - b.time);
+}
+
+function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer, account_name }: ChatParams) {
   const scheme = useColorScheme();
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];
-  const { id, account_id, name, buyer_id } = useLocalSearchParams<{
-    id: string;
-    account_id: string;
-    name: string;
-    buyer_id: string;
-  }>();
+  const server = useConfigStore((state) => state.serverUrl);
+  const authToken = useAuthStore((state) => state.token);
+  const [name, setName] = useState(initialName);
+  const [buyer_id, setBuyer] = useState(initialBuyer);
+  const [accountName, setAccountName] = useState(account_name);
+  const [chatError, setChatError] = useState('');
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
@@ -86,16 +108,39 @@ export default function ChatDetailScreen() {
   const hasMoreRef = useRef(true);
   // 头部插入历史消息的并发锁（同步 ref，state 异步更新拦不住快速二次触发）
   const loadingMoreRef = useRef(false);
+  const active = useRef(false);
+  const session = useRef(0);
+  const loadingLatest = useRef(false);
+  const observed = useRef<ChatMessage[]>([]);
+
+  const acknowledge = useCallback((loaded: ChatMessage[]) => {
+    if (!active.current || AppState.currentState !== 'active' || loaded.length === 0) return;
+    if (useConfigStore.getState().serverUrl !== server || useAuthStore.getState().token !== authToken) return;
+    const seen = mergeMessages(observed.current, loaded);
+    observed.current = seen.slice(-40);
+    const messageIds = [...new Set(seen.filter((item) => !item.isSelf && item.messageId.length <= 200)
+      .map((item) => item.messageId))];
+    const latestTime = seen[seen.length - 1].time;
+    void markInboxRead(account_id, id, { message_ids: messageIds, latest_time: latestTime }).catch(() => undefined);
+  }, [account_id, authToken, id, server]);
 
   const loadMessages = useCallback(
-    async (append: boolean) => {
-      if (!account_id || !id) return;
+    async (append: boolean, showLoading = true) => {
+      if (!account_id || !id || !server || !authToken || !active.current) return;
       if (append && !hasMoreRef.current) return;
       // 头部插入防抖：用同步 ref 拦截并发，避免在 cursor 更新前重复触发导致同一页历史被预插两遍
-      if (append && loadingMoreRef.current) return;
+      if (loadingLatest.current || loadingMoreRef.current) return;
+      const epoch = session.current;
 
       try {
-        if (!append) setLoading(true);
+        if (!append) {
+          loadingLatest.current = true;
+          if (showLoading) setLoading(true);
+          wsManager.configure(server, authToken);
+          await connectAccount(account_id);
+          if (epoch !== session.current) return;
+          wsManager.connect(account_id);
+        }
         else {
           setLoadingMore(true);
           loadingMoreRef.current = true;
@@ -109,54 +154,77 @@ export default function ChatDetailScreen() {
           append ? cursorRef.current : null,
         );
 
-        if (append) {
-          setMessages((prev) => [...resp.messages, ...prev]);
-        } else {
-          setMessages(resp.messages);
+        if (epoch !== session.current) return;
+        setChatError('');
+        setMessages((prev) => mergeMessages(prev, resp.messages));
+        if (!append) {
+          const other = resp.messages.find((message) => !message.isSelf && message.senderId && message.type !== 'system');
+          if (other) {
+            setBuyer((value) => value || other.senderId);
+            setName((value) => value || other.senderName || other.senderId);
+          }
         }
-        cursorRef.current = resp.nextCursor;
-        hasMoreRef.current = resp.hasMore;
+        acknowledge(resp.messages);
+        if (append || cursorRef.current == null) {
+          cursorRef.current = resp.nextCursor;
+          hasMoreRef.current = resp.hasMore;
+        }
       } catch (e) {
-        console.error('加载消息失败', e);
-        prependingRef.current = false; // 出错时复位，避免卡死
+        if (epoch === session.current) {
+          setChatError((e as Error).message || '加载消息失败');
+          prependingRef.current = false;
+        }
       } finally {
-        // 复位 loadingMore 同步锁
-        loadingMoreRef.current = false;
-        setLoading(false);
-        setLoadingMore(false);
-        // prependingRef 仅在"头部插入且响应为空"时在此复位（onContentSizeChange 不会触发）；
-        // 非空时交由 onContentSizeChange 复位以保持阅读位置；加 400ms 兜底定时器防卡死
-        if (append) {
-          setTimeout(() => { prependingRef.current = false; }, 400);
+        if (epoch === session.current) {
+          loadingLatest.current = false;
+          loadingMoreRef.current = false;
+          setLoading(false);
+          setLoadingMore(false);
+          if (append) setTimeout(() => { prependingRef.current = false; }, 400);
         }
       }
     },
-    [account_id, id],
+    [account_id, acknowledge, authToken, id, server],
   );
 
-  useEffect(() => {
-    loadMessages(false);
-  }, [loadMessages]);
-
-  // 设置当前活跃会话（用于 WS 消息时判断是否计未读）
-  useEffect(() => {
-    wsManager.setActiveCid(id);
-    return () => wsManager.setActiveCid(null);
-  }, [id]);
-
-  // 订阅 WebSocket 实时消息
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     if (!account_id || !id) return;
+    active.current = true;
+    const epoch = ++session.current;
+    useInboxStore.getState().setActiveChat({ accountId: account_id, cid: id });
+    if (!initialBuyer || !account_name) {
+      void getInboxConversation(account_id, id).then((row) => {
+        if (epoch !== session.current) return;
+        setBuyer(row.otherUserId);
+        setName(row.otherUserName || row.otherUserId);
+        setAccountName(row.accountName);
+      }).catch(() => undefined);
+    }
     const unsub = wsManager.onMessage((accountId, cid, message) => {
       if (accountId !== account_id || cid !== id) return;
-      // 去重：自己发的消息可能已通过乐观更新添加
-      setMessages((prev) => {
-        if (prev.some((m) => m.messageId === message.messageId)) return prev;
-        return [...prev, message];
-      });
+      setMessages((prev) => mergeMessages(prev, [message]));
+      acknowledge([message]);
     });
-    return unsub;
-  }, [account_id, id]);
+    // A live chat event can reach the detail socket just before the inbox transaction commits.
+    const unsubscribeInbox = useInboxStore.subscribe((value, previous) => {
+      if (value.revision !== previous.revision) acknowledge(observed.current);
+    });
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void loadMessages(false, false);
+    });
+    void loadMessages(false);
+    return () => {
+      session.current += 1;
+      active.current = false;
+      loadingLatest.current = false;
+      loadingMoreRef.current = false;
+      unsub();
+      unsubscribeInbox();
+      appState.remove();
+      wsManager.disconnect(account_id);
+      useInboxStore.getState().setActiveChat(null);
+    };
+  }, [account_id, account_name, acknowledge, id, initialBuyer, loadMessages]));
 
   // 加载快捷短语
   const loadPhrases = useCallback(async () => {
@@ -449,13 +517,18 @@ export default function ChatDetailScreen() {
       >
         {/* 聊天头部：买家名 + 黑名单 */}
         <View style={[styles.chatHeader, { backgroundColor: c.surface, borderBottomColor: c.border }]}>
-          <Text style={[styles.chatHeaderName, { color: c.text }]} numberOfLines={1}>
-            {name || '聊天'}
-          </Text>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.chatHeaderName, { color: c.text }]} numberOfLines={1}>{name || '聊天'}</Text>
+            <Text style={[typography.small, { color: c.textSecondary }]} numberOfLines={1}>{accountName || account_id}</Text>
+          </View>
           {account_id && id && (
             <BlacklistButton accountId={account_id} cid={id} />
           )}
         </View>
+
+        {!!chatError && <Pressable onPress={() => { void loadMessages(false, messages.length === 0); }} style={styles.loadMoreBar}>
+          <Text style={[typography.small, { color: c.error }]}>{chatError}，点此重试</Text>
+        </Pressable>}
 
         {hasMoreRef.current && messages.length > 0 && (
           <Pressable

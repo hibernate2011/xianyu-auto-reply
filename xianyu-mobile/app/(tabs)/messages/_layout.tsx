@@ -2,6 +2,8 @@ import { Stack } from 'expo-router';
 import { useColorScheme } from 'react-native';
 import { colors, typography } from '@/lib/theme';
 
+export const unstable_settings = { initialRouteName: 'index' };
+
 export default function MessagesStackLayout() {
   const scheme = useColorScheme();
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];

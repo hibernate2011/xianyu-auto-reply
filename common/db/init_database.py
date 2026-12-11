@@ -48,6 +48,7 @@ from common.db.query_conditions import not_deleted
 from common.models.card import Card
 from common.models.card_item_relation import CardItemRelation
 from common.models.listing_monitor_item import LISTING_MONITOR_ITEM_QUERY_INDEXES, ListingMonitorItem
+from common.models.mobile_inbox import MobileConversation, MobileInboxEvent, MobilePushDevice
 from common.models.risk_control_log import RISK_LOG_CREATED_INDEX, XYRiskControlLog
 from common.services.notification_types import NOTIFICATION_TYPE_DICTIONARY
 from common.utils.time_utils import get_beijing_now_naive
@@ -2460,7 +2461,11 @@ class DatabaseInitializer:
                 except Exception as e:
                     logger.warning(f"✗ 表 {table_name} 创建失败: {describe_ddl_error(e)}")
         
-        logger.info(f"数据表创建完成，共 {len(self.TABLES_DDL)} 张表")
+            await conn.run_sync(lambda bind: MobileConversation.metadata.create_all(bind, tables=[
+                MobileConversation.__table__, MobileInboxEvent.__table__, MobilePushDevice.__table__,
+            ]))
+
+        logger.info(f"数据表创建完成，共 {len(self.TABLES_DDL) + 3} 张表")
         
         # 执行字段迁移
         await self.migrate_columns()

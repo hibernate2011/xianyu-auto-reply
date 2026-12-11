@@ -67,7 +67,7 @@ def _compile_sql_with_params(statement, parameters):
     """
     try:
         sql_str = str(statement)
-        if "xy_monitor_openrouter_keys" in sql_str.lower():
+        if any(table in sql_str.lower() for table in ("xy_monitor_openrouter_keys", "xy_mobile_push_devices", "xy_mobile_conversations")):
             return sql_str
 
         # SQL 回显用于排查问题，但不能把系统密钥写入日志。系统设置表中的

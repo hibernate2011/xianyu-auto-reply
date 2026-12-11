@@ -14,7 +14,11 @@ from typing import Dict, Any, Optional, Callable
 from loguru import logger
 
 from .utils import safe_str
-from common.utils.xianyu_official_accounts import is_xianyu_official_robot_user, normalize_goofish_user_id
+from common.db.compat import db_manager
+from common.services.mobile_inbox import now_ms, record_inbox_message
+from common.utils.xianyu_official_accounts import (
+    is_xianyu_official_robot_user, is_xianyu_system_notification_user, normalize_goofish_user_id,
+)
 from common.utils.xianyu_utils import decrypt
 from common.utils.xianyu_message_parser import decode_first_content, extract_push_message_ids, interpret_content
 
@@ -649,6 +653,8 @@ class MessageHandler:
                     # 关键词、AI、默认回复以及卡片、评价、订单等自动发送流程。
                     if self._should_skip_official_robot_message(parsed):
                         return True
+
+                    await self._record_mobile_inbox(parsed, message_id)
                     
                     send_message = parsed.get("send_message", "")
                     
@@ -690,6 +696,7 @@ class MessageHandler:
                             return True
                         parsed["card_title"] = card_title
                         logger.info(f"【{self.cookie_id}】检测到系统卡片消息: {card_title}")
+                        await self._record_mobile_inbox(parsed, message_id)
                         await self._on_card_message(parsed, websocket)
                 return True
             
@@ -703,6 +710,46 @@ class MessageHandler:
             logger.error(f"【{self.cookie_id}】处理单条消息异常: {safe_str(e)}")
             return False
     
+    async def _record_mobile_inbox(self, parsed: dict, message_id: str | None) -> None:
+        """Collect chat events independently of auto-reply and external notifications."""
+        sender = normalize_goofish_user_id(parsed.get("send_user_id"))
+        cid = parsed.get("chat_id", "")
+        if not cid or len(cid) > 128 or sender in (None, "", "0", "unknown"):
+            return
+        if is_xianyu_system_notification_user(sender):
+            return
+
+        try:
+            envelope = parsed["raw_message"]["1"]
+            meta = envelope.get("10") or {}
+            timestamp = int(envelope.get("5") or 0)
+            summary = parsed.get("card_title") or str(parsed.get("send_message") or "")
+            reminder = meta.get("reminderContent")
+            if reminder in ("[图片]", "[视频]", "[语音]"):
+                summary = reminder
+            if not summary:
+                summary = "[消息]"
+            upstream_id = str(envelope.get("3") or message_id or "")
+            if not upstream_id:
+                upstream_id = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
+            incoming = sender != normalize_goofish_user_id(self.myid)
+            buyer_name = str(parsed.get("send_user_name") or "")
+            notify = incoming and bool(timestamp) and summary not in {"发来一条消息", "发来一条新消息"}
+            if notify:
+                try:
+                    keywords = await asyncio.to_thread(db_manager.get_message_filter_keywords, self.cookie_id, "skip_notify")
+                    notify = not any(keyword and keyword in summary for keyword in keywords)
+                except Exception:
+                    logger.warning(f"【{self.cookie_id}】读取手机消息通知过滤规则失败")
+                    notify = False
+            await record_inbox_message(
+                self.cookie_id, cid, upstream_id, timestamp or now_ms(), summary,
+                buyer_id=sender if incoming else "", buyer_name=buyer_name if buyer_name not in {"系统", "未知用户"} else "",
+                incoming=incoming, notify=notify,
+            )
+        except Exception:
+            logger.exception(f"【{self.cookie_id}】保存手机收件箱消息失败")
+
     def _log_chat_message(self, parsed: Dict[str, Any]) -> None:
         """打印聊天消息日志（参照旧框架格式）
         

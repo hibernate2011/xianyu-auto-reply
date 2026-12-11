@@ -9,6 +9,7 @@ import { AlertProvider } from '@/components/ui/Alert';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { verifyToken } from '@/api/wrappers/auth';
 import { logger } from '@/lib/logger';
+import { useAndroidPush } from '@/hooks/useAndroidPush';
 
 export default function RootLayout() {
   const initConfig = useConfigStore((s) => s.init);
@@ -20,6 +21,7 @@ export default function RootLayout() {
   const verifyAndSetUser = useAuthStore((s) => s.verifyAndSetUser);
   const logout = useAuthStore((s) => s.logout);
   const router = useRouter();
+  useAndroidPush();
 
   useEffect(() => {
     logger.info('APP', '应用启动，初始化配置和认证状态...');

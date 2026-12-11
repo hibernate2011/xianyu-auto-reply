@@ -69,6 +69,7 @@ class BackendWebConfig(BaseConfig):
     jwt_algorithm: str = Field(default="HS256")
     access_token_expire_minutes: int = Field(default=1440)
     refresh_token_expire_minutes: int = Field(default=60 * 24 * 7)
+    mobile_expo_access_token: str = Field(default="", repr=False, alias="MOBILE_EXPO_ACCESS_TOKEN")
     
     # CORS配置
     cors_origins_raw: str = Field(default="*", alias="CORS_ORIGINS")

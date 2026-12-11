@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { useAuthStore } from '@/stores/auth';
 import {
   getServerUrl,
   getServerProfiles,
@@ -34,11 +35,14 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   },
 
   addProfile: async (profile) => {
+    if (useAuthStore.getState().token) await useAuthStore.getState().logout();
     await addServerProfile(profile);
     await get().init();
   },
 
   switchProfile: async (index) => {
+    if (index === get().activeIndex) return;
+    if (useAuthStore.getState().token) await useAuthStore.getState().logout();
     await setActiveProfileIndex(index);
     await get().init();
   },

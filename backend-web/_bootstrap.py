@@ -170,9 +170,13 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("已禁用自动启动Goofish定时采集任务（AUTO_START_CRAWL_JOBS=false）")
     
+    from app.services.mobile_push import run_mobile_push
+    mobile_push_task = asyncio.create_task(run_mobile_push(), name="mobile-inbox-push")
     try:
         yield
     finally:
+        mobile_push_task.cancel()
+        await asyncio.gather(mobile_push_task, return_exceptions=True)
         try:
             logger.info(f"{settings.project_name} 关闭中...")
 

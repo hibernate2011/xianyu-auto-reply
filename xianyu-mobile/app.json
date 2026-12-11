@@ -31,7 +31,8 @@
       "expo-secure-store",
       "expo-status-bar",
       "expo-image-picker",
-      "expo-document-picker"
+      "expo-document-picker",
+      ["expo-notifications", { "defaultChannel": "buyer-messages" }]
     ],
     "experiments": {
       "typedRoutes": true

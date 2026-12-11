@@ -58,7 +58,8 @@ export async function getChatAccounts(): Promise<ChatAccount[]> {
 
 export async function connectAccount(accountId: string): Promise<void> {
   const client = await getApiClient();
-  await (client.POST as any)(`/api/v1/chat-new/connect/${accountId}`);
+  const { data } = await (client.POST as any)(`/api/v1/chat-new/connect/${encodeURIComponent(accountId)}`);
+  if (!data?.success) throw new Error(data?.message || '账号聊天连接失败');
 }
 
 export async function disconnectAccount(accountId: string): Promise<void> {
@@ -93,13 +94,13 @@ export async function getMessages(
   const params: Record<string, unknown> = { limit: 20 };
   if (cursor != null) params.cursor = cursor;
   const { data } = (await (client.GET as any)(
-    `/api/v1/chat-new/messages/${accountId}/${cid}`,
+    `/api/v1/chat-new/messages/${encodeURIComponent(accountId)}/${encodeURIComponent(cid)}`,
     { params: { query: params } },
   )) as { data?: MsgResponse | { success?: boolean; data?: MsgResponse | null }; error?: unknown };
-  if (!data) return { messages: [], hasMore: false, nextCursor: null };
+  if (!data) throw new Error('消息列表暂时不可用');
   if ('messages' in data) return data as MsgResponse;
-  const wrapped = (data as { success?: boolean; data?: MsgResponse | null }).data;
-  return wrapped ?? { messages: [], hasMore: false, nextCursor: null };
+  if (!data.success || !data.data) throw new Error((data as { message?: string }).message || '加载聊天记录失败');
+  return data.data;
 }
 
 export async function sendMessage(

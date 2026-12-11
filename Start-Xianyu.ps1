@@ -16,6 +16,7 @@
 
 .NOTES
     MySQL 应事先启动。脚本会复用已有 Redis，或启动本地 Redis。
+    两个前端的依赖缺失或与锁文件不一致时，启动前会执行 npm ci。
     -RedisConfig 可指定 Redis 安装目录内的配置文件名，或 Windows 绝对路径。
     默认等待 Backend-Web 就绪最多 300 秒，其他服务 120 秒。
     指定 -StartupTimeoutSeconds 时，该值用于所有服务。
@@ -427,6 +428,71 @@ function Invoke-PythonProbe {
     & $Python -c $Code 2>$null
 }
 
+function Sync-FrontendDependencies {
+    param([string]$Directory, [string]$Node, [string]$Npm)
+
+    $checkDependencies = @'
+const fs = require('node:fs')
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+const dependencyTypes = ['dependencies', 'devDependencies', 'optionalDependencies']
+
+function dependenciesMatch() {
+    const manifest = readJson('package.json')
+    const { packages: expected } = readJson('package-lock.json')
+    const { packages: installed } = readJson('node_modules/.package-lock.json')
+    const root = expected['']
+
+    for (const type of dependencyTypes) {
+        const declared = manifest[type] || {}
+        const locked = root[type] || {}
+        if (Object.keys(declared).length !== Object.keys(locked).length) return false
+        for (const [name, spec] of Object.entries(declared)) {
+            if (locked[name] !== spec) return false
+            if (type === 'optionalDependencies') continue
+            const key = 'node_modules/' + name
+            if (readJson(key + '/package.json').version !== expected[key]?.version) return false
+        }
+    }
+
+    return Object.entries(expected).every(([key, entry]) => {
+        if (!key) return true
+        const actual = installed[key]
+        if (!actual) return entry.optional === true
+        return actual.version === entry.version && actual.integrity === entry.integrity
+    })
+}
+
+try {
+    process.exitCode = dependenciesMatch() ? 0 : 1
+} catch {
+    process.exitCode = 1
+}
+'@
+
+    Push-Location -LiteralPath $Directory
+    try {
+        if (-not (Test-Path -LiteralPath 'package-lock.json' -PathType Leaf)) {
+            throw "找不到 $Directory\package-lock.json。请同步完整的项目代码。"
+        }
+
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $Node -e $checkDependencies
+        if ($LASTEXITCODE -eq 0) { return }
+
+        Write-Host "正在同步前端依赖：$Directory"
+        & $Npm ci --include=dev --prefer-offline --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) {
+            throw "前端依赖安装失败：$Directory。请查看上方 npm 日志。"
+        }
+        & $Node -e $checkDependencies
+        if ($LASTEXITCODE -ne 0) {
+            throw "前端依赖安装后仍与锁文件不一致：$Directory。请检查 npm 配置和上方日志。"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
 # 通过各服务自己的 Python 和配置类读取 .env，只返回探测所需的字段。
 $loadSettings = @'
 import sys
@@ -464,6 +530,8 @@ try {
     $root = (Resolve-Path -LiteralPath $ProjectRoot).ProviderPath
     $npm = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $npm) { throw '找不到 npm.cmd。请检查目标机器的 Node.js 和 PATH。' }
+    $node = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $node) { throw '找不到 node.exe。请检查目标机器的 Node.js 和 PATH。' }
 
     # Backend-Web 要完成数据库初始化，首次为历史数据建索引时需要更长的等待时间。
     $backendTimeout = 300
@@ -480,10 +548,12 @@ try {
     )
     $configuredPorts = @{}
     $checkedMysql = @{}
+    $frontends = @()
     foreach ($service in $services) {
         $service.Directory = Join-Path $root $service.Folder
         $service.Address = '127.0.0.1'
         if ($service.Port) {
+            $frontends += $service
             $entry = Join-Path $service.Directory 'package.json'
             $service.Executable = $npm.Source
             $service.Arguments = @('run', 'dev', '--', '--port', [string]$service.Port, '--strictPort')
@@ -532,6 +602,10 @@ try {
         if ($service.Port -in $listeners.Port) {
             throw "$($service.Name) 的端口 $($service.Port) 已被占用。请确认项目是否已启动，或排查端口冲突。"
         }
+    }
+
+    foreach ($frontend in $frontends) {
+        Sync-FrontendDependencies -Directory $frontend.Directory -Node $node.Source -Npm $npm.Source
     }
 
     if ($SingleWindow) {

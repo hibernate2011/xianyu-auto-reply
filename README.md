@@ -196,7 +196,7 @@ bash build.sh rebuild
 
 #### Windows 启动脚本
 
-按上面的源码部署步骤准备各服务的 `.env`、虚拟环境和前端依赖，并启动 MySQL。当前启动脚本同时启动返佣子系统，需一并准备推广后端和前端的依赖。在仓库根目录运行 `.\Start-Xianyu.ps1`，脚本会复用已运行的 Redis，或从 `-RedisDir` 指定的目录启动 Redis。使用 `-SingleWindow` 可在当前窗口查看全部服务日志。
+按上面的源码部署步骤准备主系统及返佣子系统的 `.env` 和 Python 虚拟环境，并启动 MySQL。在仓库根目录运行 `.\Start-Xianyu.ps1`。两个前端的依赖缺失或与锁文件不一致时，脚本会先执行 `npm ci`，再启动服务。脚本会复用已运行的 Redis，或从 `-RedisDir` 指定的目录启动 Redis。使用 `-SingleWindow` 可在当前窗口查看全部服务日志。
 
 升级后先重新安装 Python 依赖，并在 `websocket` 的虚拟环境中执行上面的两条 Chromium 安装命令。脚本默认等待 Backend-Web 就绪最多 300 秒，以便完成数据库初始化和新增索引。若首次建索引需要更长时间，可通过 `-StartupTimeoutSeconds` 统一指定各服务的等待上限。
 

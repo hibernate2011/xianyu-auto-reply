@@ -156,7 +156,7 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
       {!selected.length ? (
         <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 py-16 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-800/35 dark:text-slate-400">请选择要查看的账号</p>
       ) : (
-        <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
           <section aria-labelledby="business-seller-distribution-heading"
             className="min-w-0 rounded-xl border border-slate-200 bg-slate-50/60 dark:border-slate-700 dark:bg-slate-800/35">
             <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-200/80 px-4 py-3.5 dark:border-slate-700">
@@ -168,13 +168,10 @@ export function BusinessSellerPanel({ accounts }: { accounts: OverviewAccount[] 
                   className={`rounded-md px-2 py-1 ${layout === 'stacked' ? 'bg-slate-200/70 font-semibold dark:bg-slate-700' : 'text-slate-500 dark:text-slate-400'}`}>堆叠占比</button>
               </div>
             </header>
-            <div data-overview-export-expand data-overview-export-metrics
-              className="grid snap-x snap-mandatory auto-cols-[minmax(12rem,74%)] grid-flow-col grid-rows-2 gap-2 overflow-x-auto p-2.5 [scrollbar-width:thin] sm:snap-none sm:grid-flow-row sm:grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] sm:grid-rows-none lg:max-h-[42rem] lg:overflow-y-auto">
+            <div className="grid grid-cols-2 gap-2 p-2.5">
               {SELLER_METRICS.map((item, index) => (
-                <div key={item.name} className="min-w-0 snap-start [scroll-margin-inline:0.625rem]">
-                  <SellerMetricCard metric={item} stats={metricStats[index]} accounts={selected}
-                    layout={layout} active={metricName === item.name} onSelect={setMetricName} />
-                </div>
+                <SellerMetricCard key={item.name} metric={item} stats={metricStats[index]} accounts={selected}
+                  layout={layout} active={metricName === item.name} onSelect={setMetricName} />
               ))}
             </div>
           </section>

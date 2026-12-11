@@ -4,9 +4,14 @@ import { Link } from 'react-router-dom'
 import type { RankedProduct } from '@/api/data_analysis'
 import { AccountLabels, DEFAULT_DATES, OverviewDatePicker, useAccountSelection, type DateChoice, type OverviewAccount } from './BusinessFilters'
 import { getBusinessOverviewCache } from './businessOverviewCache'
-import { AccountBar, OverviewSectionTitle, overviewPanelStyle } from './BusinessChartUI'
+import { OverviewSectionTitle, overviewPanelStyle } from './BusinessChartUI'
 
 const number = new Intl.NumberFormat('zh-CN')
+const podiumStyles = [
+  'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+  'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200',
+  'bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300',
+]
 const dateFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
 
 function productDates(dates: DateChoice): [string, string] {
@@ -77,10 +82,17 @@ export function BusinessProductsPanel({ accounts, refresh }: { accounts: Overvie
                 {number.format(itemTotal)} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">件</span>
               </p>
             </div>
-            <ul data-overview-export-expand className="mt-2 max-h-48 space-y-2 overflow-y-auto [scrollbar-width:thin]">
+            <ul aria-label="各账号已收录商品数量" className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,4.5rem),1fr))] gap-y-4">
               {selected.map((account) => (
-                <li key={account.id}>
-                  <AccountBar account={account} value={account.item_count} maximum={maxCount} label={number.format(account.item_count)} />
+                <li key={account.id} className="min-w-0 text-center" title={`${account.name} · ${number.format(account.item_count)} 件`}>
+                  <div className="border-b border-slate-300 pt-5 dark:border-slate-600">
+                    <div className="flex h-24 flex-col items-center justify-end">
+                      <span className="mb-1 text-xs font-semibold leading-4 tabular-nums">{number.format(account.item_count)}</span>
+                      <span aria-hidden="true" className="w-7 shrink-0 rounded-t-md"
+                        style={{ height: `${100 * account.item_count / maxCount}%`, backgroundColor: account.color }} />
+                    </div>
+                  </div>
+                  <span className="mt-1.5 block break-words px-1 text-xs text-slate-600 dark:text-slate-300">{account.name}</span>
                 </li>
               ))}
             </ul>
@@ -99,36 +111,34 @@ export function BusinessProductsPanel({ accounts, refresh }: { accounts: Overvie
             {current.pending && current.products && <p role="status" className="py-1 text-xs text-slate-500">正在刷新排行…</p>}
             {!current.products ? (!current.failed && <p role="status" className="py-5 text-center text-xs text-slate-500">正在加载排行…</p>)
               : !current.products.length ? <p className="py-5 text-center text-xs text-slate-500">这段时间暂无成交商品</p> : (
-                <div data-overview-export-expand className="mt-2 max-h-60 overflow-auto [scrollbar-width:thin]">
-                  <table className="w-full table-fixed text-left text-xs">
-                    <thead className="sticky top-0 bg-white text-slate-500 dark:bg-slate-900 dark:text-slate-400">
-                      <tr className="border-b border-slate-200 dark:border-slate-700"><th scope="col" className="w-[54%] pb-1.5 font-medium">商品</th><th scope="col" className="pb-1.5 font-medium">账号</th><th scope="col" className="w-14 pb-1.5 text-right font-medium">订单数</th></tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {current.products.map((product) => {
-                        const account = selected.find(({ id }) => id === product.account_pk)
-                        const title = product.title || `商品 ${product.item_id}`
-                        return (
-                          <tr key={`${product.account_pk}:${product.item_id}`}>
-                            <td className="max-w-0 py-2 pr-2">
-                              {account && product.title ? (
-                                <Link title={title} className="block truncate font-medium text-blue-700 hover:underline dark:text-blue-300"
-                                  to={`/items?${new URLSearchParams({ account: account.account_id, item: product.item_id })}`}>{title}</Link>
-                              ) : <span className="block truncate" title={title}>{title}</span>}
-                            </td>
-                            <td className="pr-1 text-slate-600 dark:text-slate-300" title={account?.name}>
-                              <span className="flex items-center gap-1.5">
-                                {account && <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: account.color }} />}
-                                <span className="truncate">{account?.name ?? '—'}</span>
-                              </span>
-                            </td>
-                            <td className="text-right font-semibold tabular-nums">{number.format(product.order_count)}</td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                <ol aria-label="成交商品排行" className="mt-3 divide-y divide-slate-100 border-t border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+                  {current.products.map((product, index) => {
+                    const account = selected.find(({ id }) => id === product.account_pk)
+                    const title = product.title || `商品 ${product.item_id}`
+                    return (
+                      <li key={`${product.account_pk}:${product.item_id}`} className="flex items-center gap-3 py-2.5">
+                        <span aria-hidden="true" className={`grid size-7 shrink-0 place-items-center rounded-lg text-xs font-bold tabular-nums ${podiumStyles[index] ?? 'bg-slate-50 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}>
+                          {index + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="break-words text-sm font-medium">
+                            {account && product.title ? (
+                              <Link className="text-blue-700 hover:underline dark:text-blue-300"
+                                to={`/items?${new URLSearchParams({ account: account.account_id, item: product.item_id })}`}>{title}</Link>
+                            ) : title}
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                            {account && <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: account.color }} />}
+                            <span className="break-words min-w-0">{account?.name ?? '—'}</span>
+                          </div>
+                        </div>
+                        <span className="shrink-0 text-sm font-semibold tabular-nums">
+                          {number.format(product.order_count)} <span className="text-xs font-normal text-slate-500 dark:text-slate-400">单</span>
+                        </span>
+                      </li>
+                    )
+                  })}
+                </ol>
               )}
           </div>
         </div>
@@ -191,7 +201,7 @@ export function BusinessOrdersPanel({ accounts }: { accounts: OverviewAccount[] 
               ))}
             </ul>
           )}
-          <ul data-overview-export-expand className="max-h-72 space-y-2 overflow-y-auto [scrollbar-width:thin]">
+          <ul className="space-y-2">
             {rows.map(({ account, counts, total }) => (
               <li key={account.id} className="rounded-lg border border-slate-200/80 px-2.5 py-2 text-xs dark:border-slate-700">
                 <div className="mb-1.5 flex min-w-0 items-center gap-2">

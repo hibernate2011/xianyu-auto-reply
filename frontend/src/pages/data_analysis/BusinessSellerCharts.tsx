@@ -68,11 +68,11 @@ export const SellerMetricCard = memo(function SellerMetricCard({ metric, stats, 
           })}
         </div>
       ) : (
-        <div aria-label={`${metric.label}账号分布`} role="group" tabIndex={accounts.length > 3 ? 0 : undefined} data-overview-export-expand
-          className="mx-3 mb-1.5 grid max-h-[3.75rem] gap-0.5 overflow-y-auto border-t border-slate-200/80 py-[3px] [scrollbar-width:thin] focus-visible:outline focus-visible:outline-blue-500 dark:border-slate-700">
+        <div aria-label={`${metric.label}账号分布`} role="group"
+          className="mx-3 mb-1.5 grid gap-0.5 border-t border-slate-200/80 py-[3px] dark:border-slate-700">
           {accounts.map((account, index) => (
             <AccountBar key={account.id} account={account} value={values[index]}
-              maximum={maximum} label={formatValue(values[index], metric.money)} compact />
+              maximum={maximum} label={formatValue(values[index], metric.money)} />
           ))}
         </div>
       )}
@@ -109,8 +109,8 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
   }
 
   return (
-    <section id="business-seller-trend" aria-labelledby="business-seller-trend-heading" data-overview-export-trend
-      className="flex min-h-[23rem] min-w-0 scroll-mt-4 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900 lg:min-h-0">
+    <section id="business-seller-trend" aria-labelledby="business-seller-trend-heading"
+      className="flex min-h-[23rem] min-w-0 scroll-mt-4 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
       <header className="border-b border-slate-100 px-3.5 py-3 dark:border-slate-800">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h3 id="business-seller-trend-heading" className="flex items-center gap-2 text-sm font-semibold">
@@ -147,7 +147,7 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
       </div>
       {series.length ? (
         <>
-          <div data-overview-export-plot className="relative min-h-[15rem] flex-1 overflow-x-clip bg-gradient-to-b from-slate-50/70 to-white dark:from-slate-800/35 dark:to-slate-900">
+          <div className="relative aspect-[16/10] max-h-[30rem] min-h-[15rem] bg-gradient-to-b from-slate-50/70 to-white dark:from-slate-800/35 dark:to-slate-900">
             <div className="absolute inset-x-1 inset-y-2 sm:inset-x-3">
               <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 440, height: 240 }}>
                 <LineChart data={data} margin={{ top: 16, right: 14, left: 0, bottom: 2 }}>
@@ -162,7 +162,7 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
                       const row = payload[0]?.payload as TrendDay | undefined
                       if (!visible || !row) return null
                       return (
-                        <div className="max-h-64 max-w-[min(24rem,calc(100vw-4rem))] overflow-auto rounded-xl border border-slate-200 bg-white p-2.5 text-[11px] shadow-lg dark:border-slate-600 dark:bg-slate-800">
+                        <div className="max-w-[min(24rem,calc(100vw-4rem))] overflow-x-auto rounded-xl border border-slate-200 bg-white p-2.5 text-[11px] shadow-lg dark:border-slate-600 dark:bg-slate-800">
                           <p className="mb-1.5 font-semibold tabular-nums">{label}</p>
                           <table className="w-full whitespace-nowrap text-right">
                             <thead className="text-slate-500 dark:text-slate-400">
@@ -206,7 +206,7 @@ export function SellerTrendChart({ group, metrics, metric, series, data, pending
               </ResponsiveContainer>
             </div>
           </div>
-          <div aria-label="趋势图图例" data-overview-export-expand className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto border-t border-slate-100 px-3 py-2.5 dark:border-slate-800">
+          <div aria-label="趋势图图例" className="flex flex-wrap gap-1.5 border-t border-slate-100 px-3 py-2.5 dark:border-slate-800">
             {series.map((account) => (
               <button key={account.id} type="button" aria-pressed={pinned === account.id} title={`高亮${account.name}的曲线`}
                 onFocus={() => setHovered(account.id)} onBlur={() => setHovered(null)}

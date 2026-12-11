@@ -45,7 +45,7 @@ export function AccountLabels({ accounts, selection }: {
           </label>
         )}
       </div>
-      <div data-overview-export-expand className="flex max-h-24 min-w-0 flex-wrap items-start gap-1.5 overflow-y-auto">
+      <div className="flex min-w-0 flex-wrap items-start gap-1.5">
         {matches.map((account) => {
           const active = !selection.hiddenIds.has(account.id)
           return (

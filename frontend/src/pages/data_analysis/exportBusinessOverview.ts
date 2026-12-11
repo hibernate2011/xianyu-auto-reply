@@ -18,26 +18,6 @@ export async function exportBusinessOverview(source: HTMLElement) {
     clonedPaint[index].style.stroke = resolved.stroke
   })
   snapshot.querySelectorAll('[data-overview-export-ignore], .recharts-tooltip-wrapper').forEach((node) => node.remove())
-  snapshot.querySelectorAll<HTMLElement>('[data-overview-export-expand]').forEach((node) => {
-    node.style.maxHeight = 'none'
-    node.style.overflow = 'visible'
-  })
-  if (!window.matchMedia('(min-width: 640px)').matches) {
-    const metrics = snapshot.querySelector<HTMLElement>('[data-overview-export-metrics]')
-    if (metrics) {
-      metrics.style.gridAutoFlow = 'row'
-      metrics.style.gridTemplateRows = 'none'
-      metrics.style.gridTemplateColumns = 'minmax(0, 1fr)'
-    }
-  }
-  const trend = snapshot.querySelector<HTMLElement>('[data-overview-export-trend]')
-  const plot = trend?.querySelector<HTMLElement>('[data-overview-export-plot]')
-  const livePlot = source.querySelector<HTMLElement>('[data-overview-export-plot]')
-  if (trend && plot && livePlot) {
-    trend.style.alignSelf = 'start'
-    plot.style.flex = 'none'
-    plot.style.height = `${livePlot.getBoundingClientRect().height}px`
-  }
 
   const { toBlob } = await import('html-to-image')
   await document.fonts?.ready

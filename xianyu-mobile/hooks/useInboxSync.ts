@@ -45,7 +45,9 @@ export function useInboxSync(server: string | null, token: string | null) {
         if (socket !== connection) return;
         try {
           failedAttempts = 0;
-          if (JSON.parse(data).type === 'changed') invalidate();
+          const event = JSON.parse(data);
+          if (event.type === 'changed') invalidate();
+          if (event.type === 'orders') inbox.ordersChanged(event.accountId);
         } catch {
           // Ignore malformed events, a later snapshot reconciles state.
         }

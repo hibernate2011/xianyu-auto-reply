@@ -126,7 +126,7 @@ export function OrdersPanel({ orders, refreshing, error, onRefresh }: OrdersPane
           ]}
         >
           <Text style={[styles.title, { color: c.text }]} numberOfLines={2}>
-            {item.item_title || item.item_id || item.order_no}
+            {item.match_type === 'history' ? '买家历史订单 · ' : ''}{item.item_title || item.item_id || item.order_no}
           </Text>
           <View style={styles.metaRow}>
             <Text style={[styles.amount, { color: c.error }]}>

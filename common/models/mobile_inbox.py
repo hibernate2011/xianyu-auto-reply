@@ -20,6 +20,7 @@ class MobileConversation(Base):
     buyer_id: Mapped[str] = mapped_column(String(128), default="")
     buyer_name: Mapped[str] = mapped_column(String(255), default="")
     avatar: Mapped[str] = mapped_column(String(1024), default="")
+    item_id: Mapped[str | None] = mapped_column(String(64))
     item_title: Mapped[str] = mapped_column(String(512), default="")
     summary: Mapped[str] = mapped_column(String(1024), default="")
     last_time: Mapped[int] = mapped_column(BigInteger, default=0)

@@ -9,6 +9,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.services.conversation_info import best_name, buyer_key, merge_item
 from common.db.redis_client import get_redis_client
 from common.db.session import async_session_maker
 from common.models.mobile_inbox import MobileConversation as Conversation, MobileInboxEvent as Event
@@ -23,10 +24,10 @@ def inbox_channel(owner_id: int) -> str:
     return f"mobile-inbox:{owner_id}"
 
 
-async def publish_inbox_change(owner_id: int) -> None:
+async def publish_inbox_change(owner_id: int, event: str = "changed") -> None:
     try:
         redis = await get_redis_client()
-        await redis.publish(inbox_channel(owner_id), "changed")
+        await redis.publish(inbox_channel(owner_id), event)
     except Exception:
         logger.warning("手机收件箱实时更新发布失败，客户端将重新同步")
 
@@ -48,7 +49,7 @@ async def lock_conversation(
 
 async def record_inbox_message(
     account_id: str, cid: str, message_id: str, message_time: int, summary: str,
-    *, buyer_id: str = "", buyer_name: str = "", incoming: bool, notify: bool,
+    *, item_id: str = "", item_title: str = "", buyer_id: str = "", buyer_name: str = "", incoming: bool, notify: bool,
 ) -> None:
     async with async_session_maker() as db, db.begin():
         account = (await db.execute(select(XYAccount.id, XYAccount.owner_id).where(
@@ -79,11 +80,12 @@ async def record_inbox_message(
                     if conversation.push_after is None or conversation.push_attempts:
                         conversation.push_after = now_ms() + 2_000
                     conversation.push_attempts = 0
-            if buyer_id:
-                conversation.buyer_id = buyer_id[:128]
-            if buyer_name:
-                conversation.buyer_name = buyer_name[:255]
+            peer = buyer_key(buyer_id)
+            if peer and buyer_key(conversation.buyer_id) in ("", peer):
+                conversation.buyer_id = peer[:128]
+                conversation.buyer_name = best_name(conversation.buyer_name, buyer_name)
         if message_time >= conversation.last_time:
+            merge_item(conversation, item_id, item_title)
             conversation.last_time = message_time
             conversation.summary = summary[:1024]
     await publish_inbox_change(account.owner_id)
@@ -95,10 +97,14 @@ async def seed_inbox_conversation(db: AsyncSession, account_pk: int, owner_id: i
     if message_time >= conversation.last_time:
         conversation.last_time = message_time
         conversation.summary = data["lastMessageSummary"][:1024]
-    conversation.buyer_id = data["otherUserId"][:128]
-    conversation.buyer_name = data["otherUserName"][:255] or conversation.buyer_name
-    conversation.avatar = data["otherUserAvatar"][:1024] or conversation.avatar
-    conversation.item_title = data["itemTitle"][:512]
+        merge_item(conversation, data.get("itemId"), data.get("itemTitle"))
+    elif not conversation.item_title and conversation.item_id == data.get("itemId"):
+        merge_item(conversation, data.get("itemId"), data.get("itemTitle"))
+    peer = buyer_key(data.get("otherUserId"))
+    if peer and buyer_key(conversation.buyer_id) in ("", peer):
+        conversation.buyer_id = peer[:128]
+        conversation.buyer_name = best_name(conversation.buyer_name, data.get("otherUserName"))
+        conversation.avatar = (data.get("otherUserAvatar") or conversation.avatar or "")[:1024]
 
     if conversation.history_time is None:
         boundary = int(data.get("historyTime") or message_time)

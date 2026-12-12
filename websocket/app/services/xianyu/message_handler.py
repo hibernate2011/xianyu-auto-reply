@@ -744,6 +744,7 @@ class MessageHandler:
                     notify = False
             await record_inbox_message(
                 self.cookie_id, cid, upstream_id, timestamp or now_ms(), summary,
+                item_id=parsed.get("item_id"), item_title=meta.get("itemTitle"),
                 buyer_id=sender if incoming else "", buyer_name=buyer_name if buyer_name not in {"系统", "未知用户"} else "",
                 incoming=incoming, notify=notify,
             )

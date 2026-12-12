@@ -47,6 +47,7 @@ export function CustomerOrderDetailModal({ order, onClose }: {
           {detail ? (
             <ScrollView contentContainerStyle={styles.body}>
               <Text style={[typography.heading, { color: c.text }]}>{detail.item_title || order.item_title || orderNo}</Text>
+              <DetailRow label="买家昵称" value={detail.buyer_nick || order.buyer_nick || order.buyer_id || '未获取'} c={c} />
               <DetailRow label="订单编号" value={detail.order_no || orderNo} c={c} />
               <DetailRow label="订单状态" value={getStatusMeta(detail.status).label} c={c} />
               <DetailRow label="实收金额" value={`¥${detail.amount || '--'}`} c={c} />

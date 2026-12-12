@@ -6,6 +6,8 @@ export interface CustomerOrder {
   item_id: string;
   item_title: string;
   buyer_id: string;
+  buyer_nick?: string;
+  match_type?: 'related' | 'history';
   quantity: number;
   amount: string;
   status: string;
@@ -23,15 +25,19 @@ export interface CustomerOrder {
  */
 export async function getCustomerOrders(
   accountId: string,
-  buyerId: string,
+  buyerId: string | undefined,
   chatId: string,
   signal?: AbortSignal,
 ): Promise<CustomerOrder[]> {
   const client = await getApiClient();
-  const response = await client.GET('/api/v1/chat-new/customer-orders/{account_id}/{buyer_id}', {
-    params: { path: { account_id: accountId, buyer_id: buyerId }, query: { chat_id: chatId } },
-    signal,
-  });
+  const response = buyerId
+    ? await client.GET('/api/v1/chat-new/customer-orders/{account_id}/{buyer_id}', {
+        params: { path: { account_id: accountId, buyer_id: buyerId }, query: { chat_id: chatId } },
+        signal,
+      })
+    : await (client.GET as any)(`/api/v1/chat-new/customer-orders/${encodeURIComponent(accountId)}`, {
+        params: { query: { chat_id: chatId } }, signal,
+      });
   const data = response.data as CustomerOrder[] | {
     data?: CustomerOrder[];
     success?: boolean;

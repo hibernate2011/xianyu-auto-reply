@@ -2232,6 +2232,9 @@ class DatabaseInitializer:
             ("agree_deliver_notify_message", "VARCHAR(2000) DEFAULT NULL COMMENT '同意后发货-通知用户信息'", "agree_deliver_enabled"),
             ("agree_deliver_pickup_url", "VARCHAR(255) DEFAULT NULL COMMENT '同意后发货-提货URL'", "agree_deliver_notify_message"),
         ],
+        "xy_mobile_conversations": [
+            ("item_id", "VARCHAR(64) NULL", "item_title"),
+        ],
         "xy_orders": [
             ("card_only_delivered", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '仅发卡券流程是否已处理'", "delivery_fail_reason"),
             ("is_bargain", "TINYINT(1) DEFAULT 0 COMMENT '是否小刀'", "account_name"),
@@ -2633,6 +2636,9 @@ class DatabaseInitializer:
                         else:
                             logger.debug(f"✓ 表 {table_name} 已有字段 {col_name}")
                     except Exception as e:
+                        if table_name == "xy_mobile_conversations" and col_name == "item_id":
+                            # 收件箱 ORM 每次读取都需要此列，不能在缺列时通过启动健康检查。
+                            raise RuntimeError("移动端会话商品字段迁移失败，请检查数据库 ALTER 权限") from e
                         logger.warning(
                             f"✗ 表 {table_name} 字段 {col_name} 迁移失败: {describe_ddl_error(e)}"
                         )

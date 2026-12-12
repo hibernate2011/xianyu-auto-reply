@@ -941,7 +941,8 @@ class XianyuAsync:
                     
                     # 处理订单状态（参照旧框架_process_order_status_handler）
                     # 如果是付款相关消息，异步获取订单详情
-                    await self._process_order_status(raw_message, send_message, item_id, send_user_id, msg_time)
+                    if not is_plain_text:
+                        await self._process_order_status(raw_message, send_message, item_id, send_user_id, msg_time)
 
                     # 处理退款状态：收到退款卡片消息时将订单状态更新为退款中（不中断后续流程）
                     await self._process_refund_status(
@@ -1009,7 +1010,8 @@ class XianyuAsync:
                     is_plain_text = bool(parsed_message.get("is_plain_text", False))
                     
                     # 处理订单状态（获取订单详情）
-                    await self._process_order_status(raw_message, send_message, item_id, send_user_id, msg_time)
+                    if not is_plain_text:
+                        await self._process_order_status(raw_message, send_message, item_id, send_user_id, msg_time)
                     
                     # 检查是否是自动发货触发消息
                     if auto_reply_service.is_auto_delivery_trigger(send_message):
@@ -1363,7 +1365,7 @@ class XianyuAsync:
                 
                 async with async_session_maker() as session:
                     order_service = OrderService(session)
-                    await order_service.create_order_from_message(
+                    saved = await order_service.create_order_from_message(
                         order_no=order_id,
                         account_id=self.cookie_id,
                         status=order_status,
@@ -1371,12 +1373,14 @@ class XianyuAsync:
                         buyer_id=buyer_id,
                         chat_id=chat_id,
                     )
-                    logger.info(f"【{self.cookie_id}】订单 {order_id} 创建/更新成功，状态: {order_status}")
+                    if not saved:
+                        logger.warning(f"【{self.cookie_id}】订单 {order_id} 未写入，尝试核实订单详情")
             except Exception as e:
                 logger.error(f"【{self.cookie_id}】创建订单失败: {e}")
             
             # 异步获取订单详情，不阻塞主流程
-            asyncio.create_task(self._fetch_order_detail_async(order_id, item_id, buyer_id))
+            asyncio.create_task(self._fetch_order_detail_async(
+                order_id, item_id, buyer_id, pending_status=order_status, chat_id=chat_id))
             
         except Exception as e:
             logger.error(f"【{self.cookie_id}】处理订单状态失败: {e}")
@@ -1477,7 +1481,8 @@ class XianyuAsync:
         except Exception as e:
             logger.error(f"【{self.cookie_id}】处理退款状态失败: {e}")
 
-    async def _fetch_order_detail_async(self, order_id: str, item_id: str = None, buyer_id: str = None) -> None:
+    async def _fetch_order_detail_async(self, order_id: str, item_id: str = None, buyer_id: str = None,
+                                        *, pending_status=None, chat_id=None) -> None:
         """异步获取订单详情（参照旧框架_fetch_order_detail_async）
         
         不阻塞主流程，用于获取订单的规格、数量、收货人等信息
@@ -1498,7 +1503,7 @@ class XianyuAsync:
             
             order_detail_service = OrderDetailService(self.cookie_id, self.cookies_str)
             result = await order_detail_service.fetch_and_update_order_detail(
-                order_id=order_id,
+                order_id=order_id, pending_status=pending_status, chat_id=chat_id,
                 item_id=item_id,
                 buyer_id=buyer_id
             )

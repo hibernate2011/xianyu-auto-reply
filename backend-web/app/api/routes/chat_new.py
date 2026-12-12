@@ -38,38 +38,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-# 无效昵称黑名单（系统生成的非真实用户昵称 / 系统消息摘要）
-_INVALID_NICK_SET = {
-    "交易消息", "系统消息", "卡片消息",
-    "我完成了评价", "对方完成了评价", "快给ta一个评价吧～",
-    "卖家已发货", "买家已付款", "买家已确认收货", "等待您发货",
-    "超时未付款，系统关闭了订单",
-}
+from common.services.conversation_info import best_name, buyer_key, clean_id, valid_name as _is_valid_nick
+from common.services.mobile_inbox import lock_conversation, publish_inbox_change
 
-
-def _is_valid_nick(name: str) -> bool:
-    """
-    检查昵称是否有效（非空、非纯数字、非系统昵称）
-
-    过滤规则：
-    1. 空值或纯空白
-    2. 纯数字（可能是用户ID误当昵称）
-    3. 精确匹配系统消息摘要黑名单
-    4. 被方括号包裹的文本（如"[卡片消息]"去括号后匹配）
-    """
-    if not name or not name.strip():
-        return False
-    stripped = name.strip()
-    if stripped.isdigit():
-        return False
-    if stripped in _INVALID_NICK_SET:
-        return False
-    # 处理可能带方括号的系统消息摘要，如 "[我完成了评价]"
-    if stripped.startswith("[") and stripped.endswith("]"):
-        inner = stripped[1:-1]
-        if inner in _INVALID_NICK_SET:
-            return False
-    return True
 
 router = APIRouter(prefix="/chat-new")
 
@@ -243,6 +214,59 @@ async def disconnect_account(
         return ApiResponse(success=False, message=f"断开失败: {str(e)}")
 
 
+async def enrich_cached_profiles(account_id, conversations):
+    # 从 Redis 批量读取所有会话的缓存，按优先级确定昵称并回写更优数据
+    try:
+        redis_client = await get_redis_client()
+        read_pipe = redis_client.pipeline()
+        for c in conversations:
+            read_pipe.get(f"{AVATAR_CACHE_PREFIX}{account_id}:{c['cid']}")
+        results = await read_pipe.execute()
+
+        write_pipe = redis_client.pipeline()
+        need_write = False
+
+        for c, cached_raw in zip(conversations, results):
+            # 解析缓存数据
+            cached_data = {}
+            if cached_raw:
+                try:
+                    parsed = json.loads(cached_raw) if isinstance(cached_raw, str) else cached_raw
+                    if isinstance(parsed, str):
+                        cached_data = {"avatar": parsed, "nick": ""}
+                    elif isinstance(parsed, dict):
+                        cached_data = parsed
+                except (json.JSONDecodeError, TypeError):
+                    cached_data = {}
+
+            cached_nick = cached_data.get("nick", "")
+            cached_avatar = cached_data.get("avatar", "")
+            conv_nick = c.get("otherUserName", "")  # 从会话列表 reminderTitle 提取的
+
+            # 昵称优先级：会话列表有效昵称 > 缓存昵称
+            c["otherUserName"] = best_name(conv_nick, cached_nick)
+            if _is_valid_nick(conv_nick):
+                # 会话列表有有效昵称
+                # 如果缓存无昵称或缓存昵称带***而会话列表不带，则更新缓存
+                if not cached_nick or ("***" in cached_nick and "***" not in conv_nick):
+                    new_cache = {"avatar": cached_avatar, "nick": conv_nick}
+                    write_pipe.set(
+                        f"{AVATAR_CACHE_PREFIX}{account_id}:{c['cid']}",
+                        json.dumps(new_cache, ensure_ascii=False),
+                        ex=AVATAR_CACHE_TTL,
+                    )
+                    need_write = True
+            # 头像：缓存有头像且会话没有时补填
+            if cached_avatar and not c.get("otherUserAvatar"):
+                c["otherUserAvatar"] = cached_avatar
+
+        if need_write:
+            await write_pipe.execute()
+
+    except Exception as e:
+        logger.warning(f"【{account_id}】Redis批量处理用户信息失败: {e}")
+
+
 @router.get("/conversations/{account_id}")
 async def get_conversations(
     account_id: str,
@@ -294,60 +318,7 @@ async def get_conversations(
             if conv_info:
                 conversations.append(conv_info)
 
-        # 从 Redis 批量读取所有会话的缓存，按优先级确定昵称并回写更优数据
-        try:
-            redis_client = await get_redis_client()
-            read_pipe = redis_client.pipeline()
-            for c in conversations:
-                read_pipe.get(f"{AVATAR_CACHE_PREFIX}{c['cid']}")
-            results = await read_pipe.execute()
-
-            write_pipe = redis_client.pipeline()
-            need_write = False
-
-            for c, cached_raw in zip(conversations, results):
-                # 解析缓存数据
-                cached_data = {}
-                if cached_raw:
-                    try:
-                        parsed = json.loads(cached_raw) if isinstance(cached_raw, str) else cached_raw
-                        if isinstance(parsed, str):
-                            cached_data = {"avatar": parsed, "nick": ""}
-                        elif isinstance(parsed, dict):
-                            cached_data = parsed
-                    except (json.JSONDecodeError, TypeError):
-                        cached_data = {}
-
-                cached_nick = cached_data.get("nick", "")
-                cached_avatar = cached_data.get("avatar", "")
-                conv_nick = c.get("otherUserName", "")  # 从会话列表 reminderTitle 提取的
-
-                # 昵称优先级：会话列表有效昵称 > 缓存昵称
-                if _is_valid_nick(conv_nick):
-                    # 会话列表有有效昵称
-                    # 如果缓存无昵称或缓存昵称带***而会话列表不带，则更新缓存
-                    if not cached_nick or ("***" in cached_nick and "***" not in conv_nick):
-                        new_cache = {"avatar": cached_avatar, "nick": conv_nick}
-                        write_pipe.set(
-                            f"{AVATAR_CACHE_PREFIX}{c['cid']}",
-                            json.dumps(new_cache, ensure_ascii=False),
-                            ex=AVATAR_CACHE_TTL,
-                        )
-                        need_write = True
-                else:
-                    # 会话列表无有效昵称，使用缓存昵称
-                    if cached_nick:
-                        c["otherUserName"] = cached_nick
-
-                # 头像：缓存有头像且会话没有时补填
-                if cached_avatar and not c.get("otherUserAvatar"):
-                    c["otherUserAvatar"] = cached_avatar
-
-            if need_write:
-                await write_pipe.execute()
-
-        except Exception as e:
-            logger.warning(f"【{account_id}】Redis批量处理用户信息失败: {e}")
+        await enrich_cached_profiles(account_id, conversations)
 
         return ApiResponse(
             success=True,
@@ -382,7 +353,8 @@ async def get_messages(
         limit: 每页数量，默认20
     """
     try:
-        if not await _get_owned_chat_account(account_id, current_user, db):
+        account = await _get_owned_chat_account(account_id, current_user, db)
+        if not account:
             return ApiResponse(success=False, message="账号不存在或无权操作")
         manager = get_im_session_manager()
         client = manager.clients.get(account_id)
@@ -410,6 +382,30 @@ async def get_messages(
             msg_info = _parse_message(model, client.myid)
             if msg_info:
                 messages.append(msg_info)
+        # IM 返回倒序，仅回填会话对方的有效昵称。
+        candidates = [m for m in messages if not m["isSelf"] and m["type"] != "system"
+                      and buyer_key(m["senderId"]) and _is_valid_nick(m["senderName"])]
+        if candidates:
+            try:
+                row = await lock_conversation(db, account.id, account.owner_id, clean_id(cid), create=False)
+                if row:
+                    peer = buyer_key(row.buyer_id)
+                    peers = {buyer_key(m["senderId"]) for m in candidates}
+                    if not peer and len(peers) == 1:
+                        peer = peers.pop()
+                        if peer != clean_id(client.myid) and len(peer) <= 128:
+                            row.buyer_id = peer
+                    name = best_name(row.buyer_name, *(m["senderName"] for m in candidates
+                                                       if buyer_key(m["senderId"]) == peer))
+                    if name and name != row.buyer_name:
+                        row.buyer_name = name
+                    if db.is_modified(row):
+                        owner_id = account.owner_id
+                        await db.commit()
+                        await publish_inbox_change(owner_id)
+            except Exception:
+                await db.rollback()
+                logger.warning(f"【{account_id}】历史昵称回填失败")
         messages.reverse()
 
         return ApiResponse(
@@ -672,7 +668,7 @@ def _parse_conversation(conv: dict, myid: str) -> dict | None:
     try:
         # 获取单聊会话信息
         single_conv = conv.get("singleChatConversation", {})
-        cid = single_conv.get("cid", "")
+        cid = str(single_conv.get("cid") or "")
         if not cid:
             return None
         # 去掉 @goofish 后缀
@@ -686,9 +682,12 @@ def _parse_conversation(conv: dict, myid: str) -> dict | None:
         # 注意：pairFirst/pairSecond 可能带 @goofish 后缀，需先去掉再比较
         pair_first_raw = single_conv.get("pairFirst", "")
         pair_second_raw = single_conv.get("pairSecond", "")
-        pair_first = pair_first_raw.split("@")[0] if "@" in pair_first_raw else pair_first_raw
-        pair_second = pair_second_raw.split("@")[0] if "@" in pair_second_raw else pair_second_raw
-        other_user_id = pair_second if pair_first == myid else pair_first
+        pair_first = clean_id(pair_first_raw)
+        pair_second = clean_id(pair_second_raw)
+        me = clean_id(myid)
+        if not me or me not in (pair_first, pair_second):
+            return None
+        other_user_id = pair_second if pair_first == me else pair_first
 
         # 过滤无效会话：otherUserId 为空或 "0" 的是系统/通知类会话，不返回给前端
         if not other_user_id or other_user_id == "0":
@@ -722,7 +721,7 @@ def _parse_conversation(conv: dict, myid: str) -> dict | None:
                 last_ext = {}
         sender_user_id_raw = last_ext.get("senderUserId", "") if isinstance(last_ext, dict) else ""
         sender_user_id = str(sender_user_id_raw).split("@")[0] if "@" in str(sender_user_id_raw) else str(sender_user_id_raw)
-        reminder_title = last_ext.get("reminderTitle", "") if isinstance(last_ext, dict) else ""
+        reminder_title = best_name(last_ext.get("senderNick"), last_ext.get("reminderTitle")) if isinstance(last_ext, dict) else ""
         # 只有当最后一条消息的发送者是对方时，reminderTitle 才是对方名称
         # 用 other_user_id 比较比 myid 更可靠（避免格式不一致）
         # 昵称必须是有效的（非空、非纯数字），否则视为未获取到
@@ -737,7 +736,8 @@ def _parse_conversation(conv: dict, myid: str) -> dict | None:
             "otherUserId": other_user_id,
             "otherUserName": other_user_name,
             "otherUserAvatar": "",
-            "itemTitle": item_title,
+            "itemId": clean_id(ext.get("itemId")) if isinstance(ext, dict) else "",
+            "itemTitle": str(item_title or ""),
             "lastMessageSummary": last_msg_summary,
             "lastMessageTime": last_msg_time,
             "unreadCount": unread_count,
@@ -778,8 +778,8 @@ def _parse_message(model: dict, myid: str) -> dict | None:
         sender_id_raw = str(extension.get("senderUserId", "") or "") if isinstance(extension, dict) else ""
         # 去掉 @goofish 后缀，保证与 myid 比较和前端显示一致
         sender_id = sender_id_raw.split("@")[0] if "@" in sender_id_raw else sender_id_raw
-        sender_name = str(extension.get("reminderTitle", "") or "") if isinstance(extension, dict) else ""
-        is_self = sender_id == myid
+        sender_name = best_name(extension.get("senderNick"), extension.get("reminderTitle")) if isinstance(extension, dict) else ""
+        is_self = sender_id == clean_id(myid)
 
         # 解析消息内容
         content = message.get("content", {})

@@ -78,3 +78,9 @@ class XYOrder(TimestampMixin, Base):
     placed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment="下单时间")
     synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment="同步时间")
 
+
+    @property
+    def item_title(self) -> str:
+        snapshot = self.item_snapshot if isinstance(self.item_snapshot, dict) else {}
+        value = str(snapshot.get("title") or snapshot.get("itemTitle") or "").strip()
+        return value if value not in (self.item_id, "未知商品", "unknown") else ""

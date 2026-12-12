@@ -8,29 +8,34 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
-from sqlalchemy import or_, select
+from fastapi import APIRouter, BackgroundTasks, Depends
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user, get_db_session
-from common.models import User, XYAccount, XYOrder
+from app.services.mobile_conversation_refresh import refresh_missing
+from common.models import User, XYAccount
+from common.models.mobile_inbox import MobileConversation
+from common.models.auto_reply_message_log import XYAutoReplyMessageLog as Log
 from common.schemas.common import ApiResponse
-from common.services.order_service import OrderService
+from common.services.conversation_info import best_name, buyer_key, clean_id, related_orders, resolve_titles, title
 from common.utils.auth_scope import is_admin_user
 
 
 router = APIRouter(prefix="/chat-new")
 
 
+@router.get("/customer-orders/{account_id}")
 @router.get("/customer-orders/{account_id}/{buyer_id}")
 async def get_customer_orders(
     account_id: str,
-    buyer_id: str,
+    tasks: BackgroundTasks,
+    buyer_id: str = "",
     chat_id: str | None = None,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """查询指定账号下某买家的近期订单（最多 20 条，按下单时间倒序）"""
+    """查询指定账号下某买家的近期订单（最多 20 条，优先当前会话与商品，其次买家历史）"""
     account_query = select(XYAccount).where(XYAccount.account_id == account_id)
     if not is_admin_user(current_user):
         account_query = account_query.where(XYAccount.owner_id == current_user.id)
@@ -38,30 +43,34 @@ async def get_customer_orders(
     if not account:
         return ApiResponse(success=False, message="账号不存在或无权操作")
 
-    # 按买家ID匹配；若提供了会话ID则一并按会话匹配，扩大命中范围
-    customer_match = [XYOrder.buyer_id == buyer_id]
-    if chat_id:
-        customer_match.append(XYOrder.chat_id == chat_id)
-    result = await db.execute(
-        select(XYOrder)
-        .where(
-            XYOrder.owner_id == account.owner_id,
-            XYOrder.account_id == account_id,
-            or_(*customer_match),
-        )
-        .order_by(XYOrder.placed_at.desc(), XYOrder.created_at.desc())
-        .limit(20)
-    )
-    orders = result.scalars().all()
-    order_service = OrderService(db)
+    cid = clean_id(chat_id)
+    row = await db.scalar(select(MobileConversation).where(
+        MobileConversation.owner_id == account.owner_id, MobileConversation.account_pk == account.id,
+        MobileConversation.cid == cid)) if cid else None
+    buyer = buyer_key(row.buyer_id if row else "") or buyer_key(buyer_id)
+    if not (buyer or cid):
+        return ApiResponse(success=False, message="缺少会话或买家信息")
+    item = clean_id(row.item_id) if row else ""
+    # Only consider order references from this account's matching conversation.
+    ref = await db.scalar(select(Log.order_no).where(
+        Log.owner_id == account.owner_id, Log.account_id == account_id, Log.chat_id == cid,
+        Log.item_id == item if item else True,
+        Log.sender_user_id.in_([buyer, buyer + "@goofish"]) if buyer else True,
+    ).order_by(Log.id.desc()).limit(1)) if cid else None
+    orders = (await db.execute(related_orders(account, cid, buyer, item, ref or ""))).all()
+    titles = await resolve_titles(db, account, [o.item_id for o, _ in orders if not o.item_title])
     data = []
-    for order in orders:
-        item_title = await order_service.get_item_title(order.owner_id, order.item_id) if order.item_id else ""
+    for order, rank in orders:
+        item_title = (title(order.item_title, order.item_id) or titles.get(order.item_id)
+                      or (row.item_title if item and item == order.item_id else ""))
+        history = rank == 0 or bool(item and order.item_id and item != order.item_id)
         data.append({
             "order_no": order.order_no,
             "item_id": order.item_id or "",
             "item_title": item_title or order.item_id or "未知商品",
-            "buyer_id": order.buyer_id or "",
+            "buyer_id": buyer_key(order.buyer_id),
+            "buyer_nick": best_name(order.buyer_fish_nick, order.buyer_nick),
+            "match_type": "history" if history else "related",
             "quantity": order.quantity or 1,
             "amount": str(order.amount) if order.amount is not None else "",
             "status": order.status or "unknown",
@@ -70,4 +79,11 @@ async def get_customer_orders(
             "card_only_delivered": bool(order.card_only_delivered),
             "placed_at": order.placed_at.isoformat() if order.placed_at else "",
         })
+    if row:
+        nickname = best_name(*(o["buyer_nick"] for o in data if buyer and o["buyer_id"] == buyer))
+        need_profile = not best_name(row.buyer_name, nickname) or not row.avatar
+        missing_title = data and data[0]["item_title"] in ("未知商品", data[0]["item_id"])
+        order_no = data[0]["order_no"] if missing_title else None
+        if need_profile or order_no or best_name(row.buyer_name, nickname) != row.buyer_name:
+            tasks.add_task(refresh_missing, account.owner_id, account.id, cid, buyer, nickname, need_profile, order_no)
     return ApiResponse(success=True, data=data)

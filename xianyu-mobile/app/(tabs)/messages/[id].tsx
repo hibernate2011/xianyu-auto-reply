@@ -64,6 +64,17 @@ export default function ChatDetailScreen() {
 
 type ChatParams = { id: string; account_id: string; name?: string; buyer_id?: string; account_name?: string };
 
+function peerId(id?: string) {
+  const value = id?.trim().replace(/@goofish$/, '');
+  return value && !/^(0|unknown|null|undefined|2222880673631)$/i.test(value) ? value : undefined;
+}
+
+function bestName(...names: (string | undefined)[]) {
+  const valid = names.map((n) => n?.trim()).filter((n): n is string =>
+    !!n && !/^(?:[0-9]+(?:@goofish)?|unknown|系统|系统消息|交易消息|未知用户|买家|闲鱼用户|卡片消息|\[.*\])$/i.test(n));
+  return valid.find((n) => !n.includes('*')) || valid[0];
+}
+
 function mergeMessages(left: ChatMessage[], right: ChatMessage[]) {
   const merged = new Map<string, ChatMessage>();
   for (const message of [...left, ...right]) {
@@ -78,8 +89,8 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];
   const server = useConfigStore((state) => state.serverUrl);
   const authToken = useAuthStore((state) => state.token);
-  const [name, setName] = useState(initialName);
-  const [buyer_id, setBuyer] = useState(initialBuyer);
+  const [name, setName] = useState(bestName(initialName));
+  const [buyer_id, setBuyer] = useState(peerId(initialBuyer));
   const [accountName, setAccountName] = useState(account_name);
   const [chatError, setChatError] = useState('');
 
@@ -133,6 +144,23 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
     void markInboxRead(account_id, id, { message_ids: messageIds, latest_time: latestTime }).catch(() => undefined);
   }, [account_id, authToken, id, server]);
 
+  // Re-evaluate on history pagination, live events and late order responses.
+  useEffect(() => {
+    const peers = messages.filter((m) => !m.isSelf && m.type !== 'system' && peerId(m.senderId));
+    const ids = new Set(peers.map((m) => peerId(m.senderId)));
+    const buyer = buyer_id || (ids.size === 1 ? peerId(peers[0].senderId) : undefined);
+    if (!buyer) return;
+    if (!buyer_id) setBuyer(buyer);
+    let messageName: string | undefined;
+    for (let i = peers.length - 1; i >= 0; i--) {
+      if (peerId(peers[i].senderId) !== buyer) continue;
+      messageName = bestName(messageName, peers[i].senderName);
+      if (messageName && !messageName.includes('*')) break;
+    }
+    const fromOrders = orders?.filter((o) => peerId(o.buyer_id) === buyer).map((o) => o.buyer_nick) ?? [];
+    setName((current) => bestName(current, messageName, ...fromOrders));
+  }, [messages, buyer_id, orders]);
+
   const loadMessages = useCallback(
     async (append: boolean, showLoading = true) => {
       if (!account_id || !id || !server || !authToken || !active.current) return;
@@ -166,13 +194,6 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
         if (epoch !== session.current) return;
         setChatError('');
         setMessages((prev) => mergeMessages(prev, resp.messages));
-        if (!append) {
-          const other = resp.messages.find((message) => !message.isSelf && message.senderId && message.type !== 'system');
-          if (other) {
-            setBuyer((value) => value || other.senderId);
-            setName((value) => value && value !== other.senderId ? value : other.senderName || other.senderId);
-          }
-        }
         acknowledge(resp.messages);
         if (append || cursorRef.current == null) {
           cursorRef.current = resp.nextCursor;
@@ -201,12 +222,11 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
     active.current = true;
     const epoch = ++session.current;
     useInboxStore.getState().setActiveChat({ accountId: account_id, cid: id });
-    if (!initialBuyer || !account_name || !initialName || initialName === initialBuyer) {
+    if (!peerId(initialBuyer) || !account_name || !bestName(initialName)) {
       void getInboxConversation(account_id, id).then((row) => {
         if (epoch !== session.current) return;
-        setBuyer((value) => row.otherUserId || value);
-        setName((value) => row.otherUserName && row.otherUserName !== row.otherUserId
-          ? row.otherUserName : value || row.otherUserId);
+        setBuyer((value) => peerId(row.otherUserId) || value);
+        setName((value) => bestName(row.otherUserName, value));
         setAccountName((value) => row.accountName || value);
         // 从推送直接进入时没有列表快照，使用刚获取的会话游标。
         if (row.unreadCount > 0 && AppState.currentState === 'active') {
@@ -241,7 +261,7 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
   }, [account_id, account_name, acknowledge, id, initialBuyer, initialName, loadMessages]));
 
   const refreshOrders = useCallback(async () => {
-    if (!account_id || !id || !buyer_id || !server || !authToken || !active.current) return;
+    if (!account_id || !id || !server || !authToken || !active.current) return;
     ordersRequest.current?.abort();
     const request = new AbortController();
     ordersRequest.current = request;
@@ -249,7 +269,12 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
     setOrdersError('');
     try {
       const list = await getCustomerOrders(account_id, buyer_id, id, request.signal);
-      if (!request.signal.aborted) setOrders(list);
+      if (!request.signal.aborted) {
+        setOrders(list);
+        const buyers = new Set(list.filter((o) => o.match_type === 'related')
+          .map((o) => peerId(o.buyer_id)).filter(Boolean));
+        if (!buyer_id && buyers.size === 1) setBuyer([...buyers][0]);
+      }
     } catch (e) {
       if (!request.signal.aborted) {
         setOrdersError(e instanceof Error && e.message ? e.message : '加载订单失败');
@@ -264,11 +289,44 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
 
   useFocusEffect(useCallback(() => {
     void refreshOrders();
+    let delayed: ReturnType<typeof setTimeout> | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    function schedule(delay: number) {
+      clearTimeout(delayed);
+      delayed = setTimeout(() => void refreshOrders(), delay);
+    }
+    const unsubscribe = useInboxStore.subscribe((state, previous) => {
+      if (state.orderRevision !== previous.orderRevision) {
+        schedule(300);
+        const epoch = session.current;
+        void getInboxConversation(account_id, id).then((row) => {
+          if (epoch !== session.current) return;
+          setBuyer((value) => peerId(row.otherUserId) || value);
+          setName((value) => bestName(row.otherUserName, value));
+        }).catch(() => undefined);
+      }
+    });
+    const unsubscribeMessages = wsManager.onMessage((account, cid, message) => {
+      if (account !== account_id || cid !== id) return;
+      if (message.type === 'card' || /付款|拍下|发货|退款|订单|确认收货/.test(message.text)) {
+        schedule(900);
+        clearTimeout(retry);
+        retry = setTimeout(() => schedule(0), 4500);
+      }
+    });
+    const foreground = AppState.addEventListener('change', (state) => {
+      if (state === 'active') schedule(300);
+    });
     return () => {
+      clearTimeout(delayed);
+      clearTimeout(retry);
+      unsubscribe();
+      unsubscribeMessages();
+      foreground.remove();
       ordersRequest.current?.abort();
       ordersRequest.current = null;
     };
-  }, [refreshOrders]));
+  }, [account_id, id, refreshOrders]));
 
   function openOrders() {
     setShowOrders(true);
@@ -590,7 +648,7 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
         keyboardVerticalOffset={90}
       >
         <View style={[styles.chatHeader, { backgroundColor: c.surface, borderBottomColor: c.border }]}>
-          {latestOrder ? (
+          {latestOrder && !ordersError ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`查看订单详情，${orderTitle}`}
@@ -598,7 +656,7 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
               style={({ pressed }) => [styles.orderLink, pressed && styles.pressed]}
             >
               <ShoppingBag size={18} color={c.primary} />
-              <Text style={[styles.orderTitle, { color: c.text }]} numberOfLines={2}>{orderTitle}</Text>
+              <Text style={[styles.orderTitle, { color: c.text }]} numberOfLines={2}>{latestOrder.match_type === 'history' ? '买家历史订单 · ' : ''}{orderTitle}</Text>
               <ChevronRight size={16} color={c.textSecondary} />
             </Pressable>
           ) : ordersError && !ordersLoading ? (
@@ -609,7 +667,7 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
             <View style={styles.orderLink}>
               <ShoppingBag size={18} color={c.textMuted} />
               <Text style={[styles.orderHint, { color: c.textSecondary }]}>
-                {ordersLoading ? '加载订单...' : '暂无关联订单'}
+                {ordersLoading || orders === null ? '正在查询订单…' : '暂无关联订单'}
               </Text>
             </View>
           )}
@@ -810,7 +868,7 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
               <X size={24} color={c.text} />
             </Pressable>
           </View>
-          {showOrders && account_id && buyer_id ? (
+          {showOrders && account_id && id ? (
             <OrdersPanel orders={orders} refreshing={ordersLoading} error={ordersError} onRefresh={refreshOrders} />
           ) : (
             <View style={styles.empty}><Text style={{ color: c.textMuted }}>无订单信息</Text></View>

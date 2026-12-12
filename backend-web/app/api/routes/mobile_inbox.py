@@ -21,6 +21,7 @@ from common.db.redis_client import get_redis_client
 from common.models.mobile_inbox import MobileConversation as Conversation, MobilePushDevice
 from common.models.user import User
 from common.models.xy_account import XYAccount
+from common.services.conversation_info import buyer_key, best_name
 from common.services.mobile_inbox import (
     inbox_channel, lock_conversation, now_ms, publish_inbox_change, read_inbox_conversation,
 )
@@ -37,8 +38,9 @@ def serialize_conversation(row: Conversation, account_id: str, account_name: str
         "accountId": account_id,
         "accountName": account_name,
         "cid": row.cid,
-        "otherUserId": row.buyer_id,
-        "otherUserName": row.buyer_name,
+        "otherUserId": buyer_key(row.buyer_id),
+        "otherUserName": best_name(row.buyer_name),
+        "itemId": row.item_id or "",
         "otherUserAvatar": row.avatar,
         "itemTitle": row.item_title,
         "lastMessageSummary": row.summary,
@@ -222,7 +224,13 @@ async def inbox_socket(websocket: WebSocket, token: str | None = None):
                     await websocket.send_json({"type": "ping"})
                     checked_at = time.monotonic()
                 if message and message["type"] == "message":
-                    await websocket.send_json({"type": "changed"})
+                    event = message["data"]
+                    if isinstance(event, bytes):
+                        event = event.decode()
+                    if event.startswith("orders:"):
+                        await websocket.send_json({"type": "orders", "accountId": event[7:]})
+                    else:
+                        await websocket.send_json({"type": "changed"})
     except WebSocketDisconnect:
         pass
     finally:

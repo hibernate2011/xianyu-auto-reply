@@ -15,6 +15,7 @@ from app.services.account_service import AccountService
 from app.services.order_service import OrderService
 from app.services.card_service import CardService
 from app.services.websocket_client import websocket_client
+from common.services.conversation_info import best_name, resolve_titles
 from common.services.order_service import OrderDetailService
 from common.services.order_delivery_result import has_incomplete_delivery, read_delivery_result
 from common.models.xy_account import XYAccount
@@ -127,7 +128,7 @@ async def list_orders(
         spec_parts = [part for part in [order.spec_name, order.spec_value] if part]
         sku_info = " / ".join(spec_parts) if spec_parts else None
         # 从关联查询结果获取商品标题
-        item_title = item_titles.get(order.item_id, "") if order.item_id else ""
+        item_title = order.item_title or item_titles.get(order.item_id, "")
         delivery_log = delivery_log_map.get(order.order_no) if order.order_no else None
         payload.append(
             OrderOut(
@@ -137,7 +138,7 @@ async def list_orders(
                 item_id=order.item_id or "",
                 item_title=item_title,
                 buyer_id=order.buyer_id or "",
-                buyer_fish_nick=order.buyer_fish_nick or "",
+                buyer_fish_nick=best_name(order.buyer_fish_nick, order.buyer_nick),
                 chat_id=order.chat_id or "",
                 sku_info=sku_info,
                 quantity=order.quantity or 0,
@@ -285,7 +286,13 @@ async def get_order_detail(
     sku_info = " / ".join(spec_parts) if spec_parts else None
     
     # 关联查询商品标题
-    item_title = await order_service.get_item_title(order.owner_id, order.item_id)
+    item_title = order.item_title or ""
+    if not item_title and order.item_id:
+        account = await order_service.session.scalar(order_select(XYAccount).where(
+            XYAccount.account_id == order.account_id, XYAccount.owner_id == order.owner_id))
+        if account:
+            titles = await resolve_titles(order_service.session, account, [order.item_id])
+            item_title = titles.get(order.item_id, "")
     
     # 查询是否为代销订单
     from sqlalchemy import select as sa_select, func as sa_func
@@ -307,7 +314,7 @@ async def get_order_detail(
             "item_id": order.item_id or "",
             "item_title": item_title,
             "buyer_id": order.buyer_id or "",
-            "buyer_fish_nick": order.buyer_fish_nick or "",
+            "buyer_fish_nick": best_name(order.buyer_fish_nick, order.buyer_nick),
             "chat_id": order.chat_id or "",
             "spec_name": order.spec_name or "",
             "spec_value": order.spec_value or "",

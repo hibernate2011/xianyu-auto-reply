@@ -25,6 +25,8 @@ from common.db.account_query_conditions import order_has_account
 from common.models.xy_order import XYOrder
 from common.models.xy_catalog_item import XYCatalogItem
 from common.models.auto_reply_message_log import XYAutoReplyMessageLog
+from common.services.conversation_info import best_name, buyer_key, clean_id, title
+from common.services.mobile_inbox import publish_inbox_change
 from common.services.order_delivery_result import attach_delivery_result
 from common.utils.date_filters import date_range_conditions
 
@@ -680,27 +682,30 @@ class OrderService:
                 logger.warning(f"创建订单失败：账号 {account_id} 不存在")
                 return False
             
-            # 如果提供了商品ID，验证商品是否属于当前账号
+            buyer_id = buyer_key(buyer_id)
+            if buyer_id == clean_id(account.unb):
+                buyer_id = ""
+            chat_id = clean_id(chat_id)
+            item_id = clean_id(item_id)
+            existing_order = await self.session.scalar(
+                select(XYOrder).where(XYOrder.account_id == account_id,
+                                      XYOrder.order_no == order_no).with_for_update())
+            if existing_order and (existing_order.owner_id != account.owner_id
+                                   or (item_id and clean_id(existing_order.item_id) not in ("", item_id))
+                                   or (buyer_id and buyer_key(existing_order.buyer_id) not in ("", buyer_id))):
+                logger.warning(f"订单 {order_no} 归属冲突，拒绝更新")
+                return False
+
+            # 消息可早于商品同步。缺少本账号商品时先核实闲鱼订单详情再建档。
+            catalog_id = None
             if item_id:
-                item_stmt = select(XYCatalogItem).where(
-                    XYCatalogItem.item_id == item_id,
-                    XYCatalogItem.account_pk == account.id
-                )
-                item_result = await self.session.execute(item_stmt)
-                item = item_result.scalars().first()
-                
-                if not item:
-                    logger.warning(
-                        f"创建订单失败：商品 {item_id} 不属于账号 {account_id} "
-                        f"(account_pk={account.id})，跳过处理"
-                    )
+                catalog_id = await self.session.scalar(select(XYCatalogItem.id).where(
+                    XYCatalogItem.owner_id == account.owner_id,
+                    XYCatalogItem.account_pk == account.id, XYCatalogItem.item_id == item_id))
+                if catalog_id is None and not existing_order:
+                    logger.info(f"订单 {order_no} 商品尚未同步，等待订单详情核实")
                     return False
-            
-            # 检查订单是否已存在
-            existing_stmt = select(XYOrder).where(XYOrder.order_no == order_no)
-            existing_result = await self.session.execute(existing_stmt)
-            existing_order = existing_result.scalars().first()
-            
+
             if existing_order:
                 # 订单已存在，准备更新字段
                 update_values = {}
@@ -715,33 +720,20 @@ class OrderService:
                 if status and status != existing_order.status and not is_stale_downgrade:
                     update_values['status'] = status
                 
-                # 如果要更新item_id，需要验证商品归属
-                if item_id and not existing_order.item_id:
-                    item_stmt = select(XYCatalogItem).where(
-                        XYCatalogItem.item_id == item_id,
-                        XYCatalogItem.account_pk == account.id
-                    )
-                    item_result = await self.session.execute(item_stmt)
-                    item = item_result.scalars().first()
-                    
-                    if not item:
-                        logger.warning(
-                            f"更新订单失败：商品 {item_id} 不属于账号 {account_id} "
-                            f"(account_pk={account.id})，跳过更新"
-                        )
-                        return False
-                    
-                    update_values['item_id'] = item_id
-                
-                if buyer_id and not existing_order.buyer_id:
-                    update_values['buyer_id'] = buyer_id
-                if chat_id and not existing_order.chat_id:
-                    update_values['chat_id'] = chat_id
-                
+                if item_id and not clean_id(existing_order.item_id) and catalog_id is not None:
+                    update_values["item_id"] = item_id
+                if buyer_id and not buyer_key(existing_order.buyer_id):
+                    update_values["buyer_id"] = buyer_id
+                if chat_id and not clean_id(existing_order.chat_id) and (
+                    not buyer_key(existing_order.buyer_id) or buyer_key(existing_order.buyer_id) == buyer_id
+                ):
+                    update_values["chat_id"] = chat_id
+
                 if update_values:
-                    update_stmt = update(XYOrder).where(XYOrder.order_no == order_no).values(**update_values)
+                    update_stmt = update(XYOrder).where(XYOrder.id == existing_order.id).values(**update_values)
                     await self.session.execute(update_stmt)
                     await self.session.commit()
+                    await publish_inbox_change(account.owner_id, "orders:" + account_id)
                     logger.info(f"订单 {order_no} 已存在，更新字段: {update_values}")
                 else:
                     logger.info(f"订单 {order_no} 已存在，无需更新")
@@ -765,6 +757,7 @@ class OrderService:
             )
             self.session.add(new_order)
             await self.session.commit()
+            await publish_inbox_change(account.owner_id, "orders:" + account_id)
             logger.info(f"订单 {order_no} 创建成功")
             return True
             
@@ -1033,6 +1026,7 @@ class OrderService:
             if unique_order_nos:
                 existing_stmt = select(XYOrder).where(
                     XYOrder.account_id == account.account_id,
+                    XYOrder.owner_id == account.owner_id,
                     XYOrder.order_no.in_(unique_order_nos)
                 )
                 existing_result = await self.session.execute(existing_stmt)
@@ -1092,6 +1086,8 @@ class OrderService:
 
             await asyncio.sleep(1.5)
 
+        if new_inserted or updated:
+            await publish_inbox_change(account.owner_id, "orders:" + account.account_id)
         return {
             'total_fetched': total_fetched,
             'new_inserted': new_inserted,
@@ -1265,6 +1261,9 @@ class OrderService:
         from datetime import datetime
         
         common = item.get('commonData', {})
+        item_info = item.get("itemInfoVO") or item.get("itemInfo") or {}
+        if not isinstance(item_info, dict):
+            item_info = {}
         buyer_info = item.get('buyerInfoVO', {})
         price_vo = item.get('priceVO', {})
         right_vo = item.get('rightVO', {})
@@ -1318,8 +1317,9 @@ class OrderService:
         return {
             'order_no': order_no,
             'status': status,
-            'item_id': common.get('itemId', ''),
-            'buyer_id': buyer_info.get('buyerId', ''),
+            'item_id': clean_id(common.get("itemId") or item_info.get("itemId")),
+            'item_title': title(common.get('itemTitle') or item_info.get('title') or item_info.get('itemTitle'), common.get('itemId')),
+            'buyer_id': buyer_key(buyer_info.get('buyerId')),
             'buyer_nick': buyer_info.get('userNick', ''),
             'receiver_name': buyer_info.get('name', ''),
             'receiver_phone': buyer_info.get('phone', ''),
@@ -1345,7 +1345,7 @@ class OrderService:
 
         if existing is None:
             stmt = select(XYOrder).where(
-                XYOrder.order_no == order_no,
+                XYOrder.order_no == order_no, XYOrder.owner_id == account.owner_id,
                 XYOrder.account_id == account.account_id
             )
             result = await self.session.execute(stmt)
@@ -1357,12 +1357,19 @@ class OrderService:
             if parsed.get('status') and parsed['status'] != (existing.status or ''):
                 update_values['status'] = parsed['status']
             # 补充缺失数据
-            if parsed.get('buyer_id') and not existing.buyer_id:
-                update_values['buyer_id'] = parsed['buyer_id']
-            if parsed.get('buyer_nick') and not existing.buyer_nick:
-                update_values['buyer_nick'] = parsed['buyer_nick']
-            if parsed.get('item_id') and not existing.item_id:
-                update_values['item_id'] = parsed['item_id']
+            if buyer_key(parsed.get("buyer_id")) and not buyer_key(existing.buyer_id):
+                update_values["buyer_id"] = buyer_key(parsed["buyer_id"])
+            nick = best_name(existing.buyer_nick, parsed.get("buyer_nick"))[:120]
+            if nick and nick != existing.buyer_nick and (
+                not buyer_key(existing.buyer_id) or buyer_key(existing.buyer_id) == buyer_key(parsed.get("buyer_id"))
+            ):
+                update_values["buyer_nick"] = nick
+            if parsed.get("item_id") and not clean_id(existing.item_id):
+                update_values["item_id"] = parsed["item_id"]
+            if parsed.get("item_title") and not existing.item_title and (
+                not clean_id(existing.item_id) or existing.item_id == parsed["item_id"]
+            ):
+                update_values["item_snapshot"] = {**(existing.item_snapshot or {}), "title": parsed["item_title"]}
             if parsed.get('amount') is not None and not existing.amount:
                 update_values['amount'] = parsed['amount']
             # quantity 同步策略：
@@ -1411,8 +1418,9 @@ class OrderService:
                 order_no=order_no,
                 status=parsed.get('status', 'unknown'),
                 item_id=parsed.get('item_id', ''),
+                item_snapshot={"title": parsed["item_title"]} if parsed.get("item_title") else None,
                 buyer_id=parsed.get('buyer_id', ''),
-                buyer_nick=parsed.get('buyer_nick', ''),
+                buyer_nick=best_name(parsed.get('buyer_nick'))[:120],
                 receiver_name=parsed.get('receiver_name', ''),
                 receiver_phone=parsed.get('receiver_phone', ''),
                 receiver_address=parsed.get('receiver_address', ''),
@@ -1436,7 +1444,7 @@ class OrderService:
                     f"订单 {order_no} 并发插入命中唯一约束，转为更新已存在记录"
                 )
                 stmt = select(XYOrder).where(
-                    XYOrder.order_no == order_no,
+                    XYOrder.order_no == order_no, XYOrder.owner_id == account.owner_id,
                     XYOrder.account_id == account.account_id
                 )
                 result = await self.session.execute(stmt)
@@ -1736,7 +1744,8 @@ class OrderDetailService:
         self,
         order_id: str,
         item_id: str = None,
-        buyer_id: str = None
+        buyer_id: str = None,
+        *, pending_status: str | None = None, chat_id: str | None = None,
     ) -> bool:
         """获取订单详情并更新到数据库
         
@@ -1757,31 +1766,47 @@ class OrderDetailService:
             api_failed = detail is None
             
             async with async_session_maker() as session:
-                # 查询现有订单
-                stmt = select(XYOrder).where(XYOrder.order_no == order_id)
-                result = await session.execute(stmt)
-                existing_order = result.scalars().first()
-                
-                if not existing_order:
-                    logger.warning(f"【{self.cookie_id}】订单 {order_id} 不存在，无法更新")
+                from common.models.xy_account import XYAccount
+                account = await session.scalar(select(XYAccount).where(XYAccount.account_id == self.cookie_id))
+                if not account:
                     return False
-                
+                existing_order = await session.scalar(select(XYOrder).where(
+                    XYOrder.order_no == order_id, XYOrder.account_id == self.cookie_id,
+                    XYOrder.owner_id == account.owner_id).with_for_update())
+                if not existing_order:
+                    # Only a successful authenticated detail lookup can replace a missing catalog entry.
+                    if not (pending_status in {"pending_payment", "pending_ship"} and detail
+                            and clean_id(detail.get("item_id"))
+                            and buyer_key(detail.get("buyer_id")) != clean_id(account.unb)
+                            and clean_id(detail["item_id"]) == clean_id(item_id)
+                            and buyer_key(detail.get("buyer_id"))
+                            and buyer_key(buyer_id) in ("", buyer_key(detail["buyer_id"]))):
+                        logger.warning(f"【{self.cookie_id}】订单 {order_id} 无法核实，等待卖家订单同步")
+                        return False
+                    existing_order = XYOrder(owner_id=account.owner_id, account_id=self.cookie_id,
+                                             order_no=order_id, status=pending_status, chat_id=clean_id(chat_id))
+                    session.add(existing_order)
+                    await session.flush()
+
                 # 构建更新字段
                 update_values = {}
                 
-                # 更新item_id和buyer_id（如果数据库中为空）
-                if item_id and not existing_order.item_id:
-                    update_values['item_id'] = item_id
-                if buyer_id and not existing_order.buyer_id:
-                    update_values['buyer_id'] = buyer_id
-                
-                # 从API详情中补充item_id和buyer_id（如果参数未传入且数据库中为空）
+                verified_item = clean_id((detail or {}).get("item_id"))
+                verified_buyer = buyer_key((detail or {}).get("buyer_id"))
+                if (verified_item and clean_id(existing_order.item_id) not in ("", verified_item)) or (
+                    verified_buyer and buyer_key(existing_order.buyer_id) not in ("", verified_buyer)
+                ):
+                    logger.warning(f"【{self.cookie_id}】订单 {order_id} 商品或买家不符，取消回填")
+                    return False
+                if verified_item and not clean_id(existing_order.item_id):
+                    update_values["item_id"] = verified_item
+                if verified_buyer and not buyer_key(existing_order.buyer_id):
+                    update_values["buyer_id"] = verified_buyer
                 if detail:
-                    if detail.get('item_id') and not existing_order.item_id and 'item_id' not in update_values:
-                        update_values['item_id'] = detail['item_id']
-                    if detail.get('buyer_id') and not existing_order.buyer_id and 'buyer_id' not in update_values:
-                        update_values['buyer_id'] = detail['buyer_id']
-                    # 从API状态节点中检测小刀订单
+                    if detail.get("item_title") and not existing_order.item_title and (
+                        not existing_order.item_id or existing_order.item_id == verified_item
+                    ):
+                        update_values["item_snapshot"] = {**(existing_order.item_snapshot or {}), "title": detail["item_title"]}
                     if detail.get('is_bargain') and not existing_order.is_bargain:
                         update_values['is_bargain'] = True
                 
@@ -1814,9 +1839,10 @@ class OrderDetailService:
                         update_values['receiver_address'] = detail['receiver_address']
                 
                 if update_values:
-                    stmt = update(XYOrder).where(XYOrder.order_no == order_id).values(**update_values)
+                    stmt = update(XYOrder).where(XYOrder.id == existing_order.id).values(**update_values)
                     await session.execute(stmt)
                     await session.commit()
+                    await publish_inbox_change(account.owner_id, "orders:" + self.cookie_id)
                     if api_failed:
                         logger.warning(f"【{self.cookie_id}】订单 {order_id} API获取详情失败，仅通过参数更新了: {list(update_values.keys())}")
                     else:
@@ -1852,6 +1878,10 @@ class OrderDetailService:
             return True
         return False
     
+    async def fetch_item_metadata(self, order_id: str) -> dict:
+        detail = await self._fetch_order_detail(order_id)
+        return {key: detail.get(key) for key in ("item_id", "item_title", "buyer_id")} if detail else {}
+
     async def _fetch_order_detail(self, order_id: str, retry_count: int = 0) -> Optional[Dict]:
         """通过API获取订单详情
         
@@ -2008,6 +2038,7 @@ class OrderDetailService:
             # 从顶层data中提取buyer_id和item_id（作为兜底）
             top_peer_user_id = data.get('peerUserId', '')
             top_item_id = data.get('itemId', '')
+            result["item_title"] = title(data.get("itemTitle"), top_item_id)
             if top_peer_user_id:
                 result['buyer_id'] = str(top_peer_user_id)
             if top_item_id:
@@ -2035,6 +2066,7 @@ class OrderDetailService:
                                 logger.info(f"【{self.cookie_id}】订单 {order_id} 提取到下单时间: {value}")
                     
                     # 获取商品ID
+                    result['item_title'] = title(item_info.get('title') or item_info.get('itemTitle') or comp_data.get('itemTitle'), item_info.get('itemId')) or result['item_title']
                     api_item_id = item_info.get('itemId', '') or comp_data.get('itemId', '')
                     if api_item_id:
                         result['item_id'] = str(api_item_id)

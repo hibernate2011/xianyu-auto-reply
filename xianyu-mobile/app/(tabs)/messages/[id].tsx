@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -16,10 +16,11 @@ import {
   AppState,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { Stack, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { useColorScheme } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import {
+  ChevronRight,
   Image as ImageIcon,
   MessageSquareText,
   Plus,
@@ -28,11 +29,14 @@ import {
   X,
 } from 'lucide-react-native';
 import { OrdersPanel } from '@/components/OrdersPanel';
+import { CustomerOrderDetailModal } from '@/components/CustomerOrderDetailModal';
 import { BlacklistButton } from '@/components/BlacklistButton';
 import { Loading, Button, Input } from '@/components/ui';
 import { colors, spacing, typography, radius } from '@/lib/theme';
 import { wsManager } from '@/lib/ws';
-import { getInboxConversation, markInboxRead } from '@/api/wrappers/inbox';
+import { chatTimeLabel } from '@/lib/chatTime';
+import { getInboxConversation, markConversationRead, markInboxRead } from '@/api/wrappers/inbox';
+import { getCustomerOrders, type CustomerOrder } from '@/api/wrappers/orders';
 import { useInboxStore } from '@/stores/inbox';
 import { useAuthStore } from '@/stores/auth';
 import { useConfigStore } from '@/stores/config';
@@ -86,6 +90,11 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
   const [loadingMore, setLoadingMore] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [showOrders, setShowOrders] = useState(false);
+  const [orders, setOrders] = useState<CustomerOrder[] | null>(null);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState('');
+  const [selectedOrder, setSelectedOrder] = useState<CustomerOrder | null>(null);
+  const ordersRequest = useRef<AbortController | null>(null);
 
   // 快捷短语
   const [phrases, setPhrases] = useState<QuickPhrase[]>([]);
@@ -161,7 +170,7 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
           const other = resp.messages.find((message) => !message.isSelf && message.senderId && message.type !== 'system');
           if (other) {
             setBuyer((value) => value || other.senderId);
-            setName((value) => value || other.senderName || other.senderId);
+            setName((value) => value && value !== other.senderId ? value : other.senderName || other.senderId);
           }
         }
         acknowledge(resp.messages);
@@ -192,12 +201,17 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
     active.current = true;
     const epoch = ++session.current;
     useInboxStore.getState().setActiveChat({ accountId: account_id, cid: id });
-    if (!initialBuyer || !account_name) {
+    if (!initialBuyer || !account_name || !initialName || initialName === initialBuyer) {
       void getInboxConversation(account_id, id).then((row) => {
         if (epoch !== session.current) return;
-        setBuyer(row.otherUserId);
-        setName(row.otherUserName || row.otherUserId);
-        setAccountName(row.accountName);
+        setBuyer((value) => row.otherUserId || value);
+        setName((value) => row.otherUserName && row.otherUserName !== row.otherUserId
+          ? row.otherUserName : value || row.otherUserId);
+        setAccountName((value) => row.accountName || value);
+        // 从推送直接进入时没有列表快照，使用刚获取的会话游标。
+        if (row.unreadCount > 0 && AppState.currentState === 'active') {
+          return markConversationRead(row).then(() => useInboxStore.getState().invalidate());
+        }
       }).catch(() => undefined);
     }
     const unsub = wsManager.onMessage((accountId, cid, message) => {
@@ -224,7 +238,42 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
       wsManager.disconnect(account_id);
       useInboxStore.getState().setActiveChat(null);
     };
-  }, [account_id, account_name, acknowledge, id, initialBuyer, loadMessages]));
+  }, [account_id, account_name, acknowledge, id, initialBuyer, initialName, loadMessages]));
+
+  const refreshOrders = useCallback(async () => {
+    if (!account_id || !id || !buyer_id || !server || !authToken || !active.current) return;
+    ordersRequest.current?.abort();
+    const request = new AbortController();
+    ordersRequest.current = request;
+    setOrdersLoading(true);
+    setOrdersError('');
+    try {
+      const list = await getCustomerOrders(account_id, buyer_id, id, request.signal);
+      if (!request.signal.aborted) setOrders(list);
+    } catch (e) {
+      if (!request.signal.aborted) {
+        setOrdersError(e instanceof Error && e.message ? e.message : '加载订单失败');
+      }
+    } finally {
+      if (ordersRequest.current === request) {
+        ordersRequest.current = null;
+        setOrdersLoading(false);
+      }
+    }
+  }, [account_id, authToken, buyer_id, id, server]);
+
+  useFocusEffect(useCallback(() => {
+    void refreshOrders();
+    return () => {
+      ordersRequest.current?.abort();
+      ordersRequest.current = null;
+    };
+  }, [refreshOrders]));
+
+  function openOrders() {
+    setShowOrders(true);
+    if (!ordersRequest.current) void refreshOrders();
+  }
 
   // 加载快捷短语
   const loadPhrases = useCallback(async () => {
@@ -438,18 +487,8 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
     ]);
   }
 
-  function formatTime(ts: number): string {
-    if (!ts) return '';
-    const d = new Date(ts);
-    return `${d.getHours().toString().padStart(2, '0')}:${d
-      .getMinutes()
-      .toString()
-      .padStart(2, '0')}`;
-  }
-
-  // 消息项渲染（useCallback 稳定引用，避免 WS 高频消息导致全列表重渲染）
-  const renderMessage = useCallback(
-    ({ item }: { item: ChatMessage }) => (
+  const renderBubble = useCallback(
+    (item: ChatMessage) => (
       <Pressable
         onLongPress={() => handleMessageLongPress(item)}
         delayLongPress={400}
@@ -500,27 +539,90 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
     [id, account_id, name, c.primary, c.surface, c.border, c.text, c.textMuted, c.error, recalling],
   );
 
+  const renderMessage = useCallback(
+    ({ item, index }: { item: ChatMessage; index: number }) => {
+      const label = chatTimeLabel(item.time, messages[index - 1]?.time, new Date());
+      return (
+        <>
+          {!!label && <Text style={[styles.msgTime, { color: c.textMuted }]}>{label}</Text>}
+          {renderBubble(item)}
+        </>
+      );
+    },
+    [messages, renderBubble, c.textMuted],
+  );
+
+  const navigationOptions = useMemo(() => ({
+    headerTitle: () => (
+      <View style={styles.navigationTitle}>
+        <Text style={[styles.navigationName, { color: c.text }]} numberOfLines={1}>{name || buyer_id || '聊天'}</Text>
+        {!!(accountName || account_id) && (
+          <Text style={[styles.navigationAccount, { color: c.textSecondary }]} numberOfLines={1}>
+            {accountName || account_id}
+          </Text>
+        )}
+      </View>
+    ),
+  }), [accountName, account_id, buyer_id, c.text, c.textSecondary, name]);
+  const screenOptions = <Stack.Screen options={navigationOptions} />;
+
   if (loading) {
     return (
-      <SafeAreaView style={[styles.container, { backgroundColor: c.background }]}>
-        <Loading label="加载消息..." />
-      </SafeAreaView>
+      <>
+        {screenOptions}
+        <SafeAreaView style={[styles.container, { backgroundColor: c.background }]}>
+          <Loading label="加载消息..." />
+        </SafeAreaView>
+      </>
     );
   }
 
+  const latestOrder = orders?.[0];
+  const orderCount = orders?.length ?? 0;
+  const orderTitle = latestOrder && (latestOrder.item_title || latestOrder.item_id || latestOrder.order_no);
+
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: c.background }]} edges={['bottom']}>
+      {screenOptions}
       <KeyboardAvoidingView
         style={styles.container}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         keyboardVerticalOffset={90}
       >
-        {/* 聊天头部：买家名 + 黑名单 */}
         <View style={[styles.chatHeader, { backgroundColor: c.surface, borderBottomColor: c.border }]}>
-          <View style={{ flex: 1 }}>
-            <Text style={[styles.chatHeaderName, { color: c.text }]} numberOfLines={1}>{name || '聊天'}</Text>
-            <Text style={[typography.small, { color: c.textSecondary }]} numberOfLines={1}>{accountName || account_id}</Text>
-          </View>
+          {latestOrder ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`查看订单详情，${orderTitle}`}
+              onPress={() => setSelectedOrder(latestOrder)}
+              style={({ pressed }) => [styles.orderLink, pressed && styles.pressed]}
+            >
+              <ShoppingBag size={18} color={c.primary} />
+              <Text style={[styles.orderTitle, { color: c.text }]} numberOfLines={2}>{orderTitle}</Text>
+              <ChevronRight size={16} color={c.textSecondary} />
+            </Pressable>
+          ) : ordersError && !ordersLoading ? (
+            <Pressable accessibilityRole="button" onPress={refreshOrders} style={styles.orderLink}>
+              <Text style={[styles.orderHint, { color: c.error }]}>加载订单失败，点此重试</Text>
+            </Pressable>
+          ) : (
+            <View style={styles.orderLink}>
+              <ShoppingBag size={18} color={c.textMuted} />
+              <Text style={[styles.orderHint, { color: c.textSecondary }]}>
+                {ordersLoading ? '加载订单...' : '暂无关联订单'}
+              </Text>
+            </View>
+          )}
+          {orderCount > 1 && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="查看关联订单列表"
+              onPress={openOrders}
+              style={styles.orderCount}
+            >
+              <Text style={[typography.small, { color: c.primary }]}>{orderCount} 笔</Text>
+            </Pressable>
+          )}
           {account_id && id && (
             <BlacklistButton accountId={account_id} cid={id} />
           )}
@@ -648,7 +750,9 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
 
           {/* 客户订单面板 */}
           <Pressable
-            onPress={() => setShowOrders(true)}
+            onPress={openOrders}
+            accessibilityRole="button"
+            accessibilityLabel="查看客户订单"
             style={({ pressed }) => [
               styles.iconBtn,
               { opacity: pressed ? 0.6 : 1 },
@@ -706,13 +810,17 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
               <X size={24} color={c.text} />
             </Pressable>
           </View>
-          {account_id && buyer_id ? (
-            <OrdersPanel accountId={account_id} buyerId={buyer_id} />
+          {showOrders && account_id && buyer_id ? (
+            <OrdersPanel orders={orders} refreshing={ordersLoading} error={ordersError} onRefresh={refreshOrders} />
           ) : (
             <View style={styles.empty}><Text style={{ color: c.textMuted }}>无订单信息</Text></View>
           )}
         </View>
       </Modal>
+
+      {selectedOrder && (
+        <CustomerOrderDetailModal order={selectedOrder} onClose={() => setSelectedOrder(null)} />
+      )}
 
       {/* 消息撤回操作菜单 */}
       <Modal
@@ -825,10 +933,25 @@ function ChatDetail({ id, account_id, name: initialName, buyer_id: initialBuyer,
 const styles = StyleSheet.create({
   container: { flex: 1 },
   loadMoreBar: { paddingVertical: spacing.sm, alignItems: 'center' },
-  chatHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, borderBottomWidth: 1 },
-  chatHeaderName: { ...typography.heading, flex: 1, marginRight: spacing.sm },
+  navigationTitle: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, maxWidth: '100%' },
+  navigationName: { ...typography.heading, flexShrink: 1 },
+  navigationAccount: { ...typography.small, maxWidth: '48%', flexShrink: 1 },
+  chatHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  orderLink: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.xs, minHeight: 44 },
+  orderTitle: { ...typography.caption, fontWeight: '600', flexShrink: 1 },
+  orderHint: { ...typography.caption, flexShrink: 1 },
+  orderCount: { minHeight: 44, justifyContent: 'center', paddingHorizontal: spacing.xs },
+  pressed: { opacity: 0.65 },
   loadMoreText: { ...typography.caption },
   msgList: { padding: spacing.md, gap: spacing.sm },
+  msgTime: { ...typography.caption, textAlign: 'center', marginVertical: spacing.md },
   msgRow: { flexDirection: 'row', gap: spacing.sm, maxWidth: '100%' },
   msgRowSelf: { justifyContent: 'flex-end' },
   msgRowOther: { justifyContent: 'flex-start' },

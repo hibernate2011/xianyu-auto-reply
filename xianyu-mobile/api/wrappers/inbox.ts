@@ -82,3 +82,11 @@ export async function markInboxRead(accountId: string, cid: string, scope: ReadS
   await (client.POST as any)(`${conversationPath(accountId, cid)}/read`, { body: scope });
 }
 
+/** 确认会话快照中的全部未读，包括聊天页尚未加载的历史消息。 */
+export function markConversationRead(row: InboxConversation) {
+  return markInboxRead(row.accountId, row.cid, {
+    event_cursor: row.eventCursor,
+    history_cursor: row.historyCursor,
+  });
+}
+

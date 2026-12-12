@@ -1,4 +1,5 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
+import { useFocusEffect } from 'expo-router';
 import {
   View,
   Text,
@@ -126,9 +127,18 @@ export default function OrdersPage() {
   const [detail, setDetail] = useState<OrderDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  // 账号列表（用于同步与设置）
+  // 订单展示、同步与设置共用账号缓存
   const accounts = useAccountsStore((s) => s.options);
   const loadAccountOptions = useAccountsStore((s) => s.load);
+  useFocusEffect(
+    useCallback(() => {
+      loadAccountOptions().catch((e) => console.warn('加载账号备注失败', e));
+    }, [loadAccountOptions]),
+  );
+  const accountLabels = useMemo(
+    () => new Map(accounts.map(({ id, remark }) => [id, remark?.trim() || id])),
+    [accounts],
+  );
 
   // 同步闲鱼订单
   const [syncPickerVisible, setSyncPickerVisible] = useState(false);
@@ -472,15 +482,15 @@ export default function OrdersPage() {
               >
                 买家：{item.buyer_nick || item.buyer_id || '--'}
               </Text>
-              <Text style={[styles.orderNo, { color: c.textMuted }]} numberOfLines={1}>
-                {item.order_no}
+              <Text style={[styles.subText, { color: c.textMuted }]} numberOfLines={1}>
+                账号：{item.account_id ? accountLabels.get(item.account_id) ?? item.account_id : '--'}
               </Text>
             </View>
           </Card>
         </SwipeableRow>
       );
     },
-    [openDetail, refreshOrders, c.text, c.error, c.info, c.surfaceAlt, c.textSecondary, c.textMuted, c.warning, c.primary, dark],
+    [accountLabels, openDetail, refreshOrders, c.text, c.error, c.info, c.surfaceAlt, c.textSecondary, c.textMuted, c.warning, c.primary, dark],
   );
 
   if (loading) {
@@ -562,13 +572,14 @@ export default function OrdersPage() {
         animationType="fade"
         onRequestClose={() => setDetailVisible(false)}
       >
-        <Pressable
-          style={styles.modalOverlay}
-          onPress={() => setDetailVisible(false)}
-        >
+        <View style={styles.modalOverlay}>
           <Pressable
-            style={[styles.modalCard, { backgroundColor: c.surface, borderColor: c.border }]}
-            onPress={() => {}}
+            style={StyleSheet.absoluteFill}
+            onPress={() => setDetailVisible(false)}
+            accessibilityLabel="关闭订单详情"
+          />
+          <View
+            style={[styles.modalCard, styles.detailCard, { backgroundColor: c.surface, borderColor: c.border }]}
           >
             <View style={[styles.modalHeader, { borderBottomColor: c.border }]}>
               <Text style={[styles.modalTitle, { color: c.text }]}>订单详情</Text>
@@ -591,7 +602,7 @@ export default function OrdersPage() {
                 style={styles.modalBody}
                 contentContainerStyle={styles.modalBodyContent}
               >
-                <Text style={[styles.title, { color: c.text }]} numberOfLines={3}>
+                <Text style={[styles.title, { color: c.text }]}>
                   {detail.item_title || detail.order_no}
                 </Text>
                 <View style={styles.detailGrid}>
@@ -723,8 +734,8 @@ export default function OrdersPage() {
                 </View>
               </ScrollView>
             ) : null}
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
 
       {/* 同步账号选择弹窗 */}
@@ -1052,7 +1063,6 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   subText: { ...typography.small, flexShrink: 1 },
-  orderNo: { ...typography.small },
   empty: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -1088,7 +1098,8 @@ const styles = StyleSheet.create({
   closeBtn: { fontSize: 20, paddingHorizontal: spacing.xs },
   modalHint: { ...typography.caption, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs },
   modalLoading: { height: 220 },
-  modalBody: {},
+  detailCard: { height: '80%' },
+  modalBody: { flex: 1 },
   modalBodyContent: { padding: spacing.lg, gap: spacing.sm },
   detailGrid: { gap: spacing.sm },
   // 账号选择列表

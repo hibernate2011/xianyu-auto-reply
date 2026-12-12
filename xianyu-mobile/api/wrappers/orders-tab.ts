@@ -204,8 +204,7 @@ export async function getOrders(
 /**
  * 获取订单详情。
  *
- * 响应可能裸返回 OrderDetail，也可能包一层 `{ success, data }`，两种都兼容
- * （与 api/wrappers/orders.ts 中 getOrderDetail 的处理方式保持一致）。
+ * 响应可能裸返回 OrderDetail，也可能包一层 `{ success, data }`，两种都兼容。
  */
 export async function getOrderDetail(orderNo: string): Promise<OrderDetail> {
   const client = await getApiClient();

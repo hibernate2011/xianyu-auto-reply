@@ -7,7 +7,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Check, ChevronDown, MessageCircle, Search, X } from 'lucide-react-native';
 import { EmptyState, SwipeableRow } from '@/components/ui';
-import { getInbox, markInboxRead, syncInboxHistory, type InboxConversation } from '@/api/wrappers/inbox';
+import { getInbox, markConversationRead, syncInboxHistory, type InboxConversation } from '@/api/wrappers/inbox';
 import { useInboxStore } from '@/stores/inbox';
 import { useConfigStore } from '@/stores/config';
 import { useAuthStore } from '@/stores/auth';
@@ -125,12 +125,26 @@ export default function MessagesScreen() {
   }
 
   async function markRead(row: InboxConversation) {
+    if (!row.unreadCount) return;
     setActionError('');
+    const readRow = { ...row, unreadCount: 0 };
+    setRows((previous) => previous.map((item) => item === row ? readRow : item));
+    const before = useInboxStore.getState();
+    const updated = before.accounts.map((item) => item.accountId === row.accountId
+      ? { ...item, unreadCount: Math.max(0, item.unreadCount - row.unreadCount) }
+      : item);
+    before.setSummary({ accounts: updated, unreadCount: updated.reduce((sum, item) => sum + item.unreadCount, 0) });
     try {
-      await markInboxRead(row.accountId, row.cid, { event_cursor: row.eventCursor, history_cursor: row.historyCursor });
-      useInboxStore.getState().invalidate();
+      await markConversationRead(row);
     } catch {
+      // 仅回滚本次乐观更新，避免覆盖新消息或其他会话的更新。
+      setRows((previous) => previous.map((item) => item === readRow ? row : item));
+      if (useInboxStore.getState().accounts === updated) {
+        before.setSummary({ accounts: before.accounts, unreadCount: before.unreadCount });
+      }
       setActionError('标记已读失败，请重试');
+    } finally {
+      useInboxStore.getState().invalidate();
     }
   }
 
@@ -178,7 +192,7 @@ export default function MessagesScreen() {
 
       {loading && rows.length === 0 ? <ActivityIndicator style={styles.loader} color={c.primary} /> : (
         <FlatList
-          data={rows}
+          data={unreadOnly ? rows.filter((row) => row.unreadCount > 0) : rows}
           keyExtractor={conversationKey}
           style={{ backgroundColor: c.surface }}
           keyboardShouldPersistTaps="handled"
@@ -197,7 +211,10 @@ export default function MessagesScreen() {
                   (row) => row.accountId !== item.accountId || row.cid !== item.cid,
                 )) },
               ]}
-              onPress={() => openInboxChat(router, item)}>
+              onPress={() => {
+                openInboxChat(router, item);
+                void markRead(item);
+              }}>
               <ConversationRow row={item} c={c} />
             </SwipeableRow>
           )}

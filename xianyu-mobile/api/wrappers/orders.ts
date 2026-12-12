@@ -1,4 +1,4 @@
-import { getApiClient, extractError } from './client';
+import { getApiClient } from './client';
 
 /** 客户订单（会话对方买家视角的订单摘要） */
 export interface CustomerOrder {
@@ -15,20 +15,6 @@ export interface CustomerOrder {
   placed_at: string;
 }
 
-/** 订单详情（含规格与收货信息） */
-export interface OrderDetail {
-  order_no: string;
-  item_title: string;
-  amount: string;
-  quantity: number;
-  status: string;
-  spec_name?: string;
-  spec_value?: string;
-  receiver_name?: string;
-  receiver_phone?: string;
-  receiver_address?: string;
-}
-
 /**
  * 获取客户订单列表
  *
@@ -38,41 +24,22 @@ export interface OrderDetail {
 export async function getCustomerOrders(
   accountId: string,
   buyerId: string,
+  chatId: string,
+  signal?: AbortSignal,
 ): Promise<CustomerOrder[]> {
   const client = await getApiClient();
-  const { data } = (await (client.GET as any)(
-    `/api/v1/chat-new/customer-orders/${accountId}/${buyerId}`,
-  )) as {
-    data?: CustomerOrder[] | { data?: CustomerOrder[]; success?: boolean };
-    error?: unknown;
-  };
-  if (!data) return [];
+  const response = await client.GET('/api/v1/chat-new/customer-orders/{account_id}/{buyer_id}', {
+    params: { path: { account_id: accountId, buyer_id: buyerId }, query: { chat_id: chatId } },
+    signal,
+  });
+  const data = response.data as CustomerOrder[] | {
+    data?: CustomerOrder[];
+    success?: boolean;
+    message?: string;
+  } | undefined;
   if (Array.isArray(data)) return data;
-  return (data as { data?: CustomerOrder[] }).data ?? [];
-}
-
-/**
- * 获取订单详情
- *
- * 订单接口响应包一层 `{ success, data }`，这里同时兼容裸对象。
- */
-export async function getOrderDetail(orderNo: string): Promise<OrderDetail> {
-  const client = await getApiClient();
-  const { data } = (await (client.GET as any)(
-    `/api/v1/orders/${orderNo}`,
-  )) as {
-    data?: OrderDetail | { success?: boolean; data?: OrderDetail; message?: string };
-    error?: unknown;
-  };
-  if (!data) throw new Error('获取订单详情失败');
-  // 裸对象：直接含 order_no
-  if (typeof data === 'object' && 'order_no' in data) {
-    return data as OrderDetail;
-  }
-  // 包一层：{ success, data }
-  const wrapped = data as { data?: OrderDetail; message?: string };
-  if (wrapped.data) return wrapped.data;
-  throw new Error(wrapped.message || '获取订单详情失败');
+  if (!data || data.success === false) throw new Error(data?.message || '获取客户订单失败');
+  return data.data ?? [];
 }
 
 /**

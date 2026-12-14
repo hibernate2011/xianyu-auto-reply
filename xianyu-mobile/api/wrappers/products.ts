@@ -314,7 +314,7 @@ function normalizeMonitoredItem(raw: Record<string, unknown>): MonitoredItem {
     pic_url: str(raw.pic_url).replace(/^\/\//, 'https://'),
     seller_nick: str(raw.seller_nick),
     area: str(raw.area),
-    tags: str(raw.tags),
+    tags: str(raw.tags).replace(/(^|[,，])\s*freeShippingIcon\s*(?=[,，]|$)/g, '$1包邮'),
     publish_time: str(raw.publish_time),
     monitor_task_keyword: str(raw.monitor_task_keyword),
     title: str(raw.title ?? raw.item_title),

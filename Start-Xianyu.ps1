@@ -16,6 +16,7 @@
 
 .NOTES
     MySQL 应事先启动。脚本会复用已有 Redis，或启动本地 Redis。
+    首次同步或 pyproject.toml 变更时，启动前会在对应的 .venv 中安装 Python 依赖。
     两个前端的依赖缺失或与锁文件不一致时，启动前会执行 npm ci。
     -RedisConfig 可指定 Redis 安装目录内的配置文件名，或 Windows 绝对路径。
     默认等待 Backend-Web 就绪最多 300 秒，其他服务 120 秒。
@@ -428,6 +429,35 @@ function Invoke-PythonProbe {
     & $Python -c $Code 2>$null
 }
 
+function Sync-PythonDependencies {
+    param([string]$Directory, [string]$Python)
+
+    $manifest = Join-Path $Directory 'pyproject.toml'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        throw "找不到 $manifest。请同步完整的项目代码。"
+    }
+
+    $stamp = Join-Path $Directory '.venv\xianyu-pyproject.sha256'
+    $hash = (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash
+    if (Test-Path -LiteralPath $stamp -PathType Leaf) {
+        if ([IO.File]::ReadAllText($stamp) -eq $hash) { return }
+        Remove-Item -LiteralPath $stamp
+    }
+
+    Push-Location -LiteralPath $Directory
+    try {
+        Write-Host "正在同步 Python 依赖：$Directory"
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $Python -m pip --disable-pip-version-check install -e .
+        if ($LASTEXITCODE -ne 0) {
+            throw "Python 依赖安装失败：$Directory。请查看上方 pip 日志。"
+        }
+        [IO.File]::WriteAllText($stamp, $hash)
+    } finally {
+        Pop-Location
+    }
+}
+
 function Sync-FrontendDependencies {
     param([string]$Directory, [string]$Node, [string]$Npm)
 
@@ -569,6 +599,7 @@ try {
         }
 
         if (-not $service.Port) {
+            Sync-PythonDependencies -Directory $service.Directory -Python $service.Executable
             Push-Location -LiteralPath $service.Directory
             try {
                 $settingsJson = Invoke-PythonProbe -Python $service.Executable -Code $readSettings

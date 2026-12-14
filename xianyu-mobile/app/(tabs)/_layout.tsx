@@ -1,5 +1,6 @@
 import { Tabs } from 'expo-router';
 import { useColorScheme } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 // StackActions 未在 expo-router 顶层导出，从其内置 react-navigation routers 取用
 import { StackActions } from 'expo-router/build/react-navigation/routers';
 import { colors, typography } from '@/lib/theme';
@@ -10,6 +11,7 @@ import { useConfigStore } from '@/stores/config';
 import { useInboxStore } from '@/stores/inbox';
 
 export default function TabsLayout() {
+  const insets = useSafeAreaInsets();
   const scheme = useColorScheme();
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];
   const server = useConfigStore((state) => state.serverUrl);
@@ -28,8 +30,8 @@ export default function TabsLayout() {
           borderTopColor: c.borderLight,
           borderTopWidth: 1,
           elevation: 0,
-          height: 56,
-          paddingBottom: 4,
+          height: 56 + insets.bottom,
+          paddingBottom: 4 + insets.bottom,
           paddingTop: 4,
         },
         tabBarActiveTintColor: c.primary,

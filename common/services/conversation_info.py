@@ -10,11 +10,11 @@ from common.models.xy_order import XYOrder as Order
 from common.utils.xianyu_official_accounts import SYSTEM_NOTIFICATION_USER_IDS, is_xianyu_system_notification_user
 
 
-_NOTICE = re.compile(r"(?:[你您]有(?:一|\d+)条新消息|买家已拍下[，,]?\s*(?:待付款|等待付款))[！!。]?")
+_NOTICE = re.compile(r"(?:[你您]有(?:一|\d+)条新消息|买家已拍下[，,]?\s*(?:待付款|等待付款)|等待[你您]发货)[！!。]?")
 _INVALID_NICK_SET = {
     "交易消息", "系统消息", "卡片消息",
     "我完成了评价", "对方完成了评价", "快给ta一个评价吧～",
-    "卖家已发货", "买家已付款", "买家已确认收货", "等待您发货",
+    "卖家已发货", "买家已付款", "买家已确认收货",
     "超时未付款，系统关闭了订单",
 }
 

@@ -1,11 +1,11 @@
 import type { useRouter } from 'expo-router';
 import type { InboxConversation } from '@/api/wrappers/inbox';
 
-const notice = /^(?:[你您]有(?:一|\d+)条新消息|买家已拍下[，,]?\s*(?:待付款|等待付款))[！!。]?$/;
+const notice = /^(?:[你您]有(?:一|\d+)条新消息|买家已拍下[，,]?\s*(?:待付款|等待付款)|等待[你您]发货)[！!。]?$/;
 const placeholders = new Set([
   '系统', '系统消息', '交易消息', '未知用户', '买家', '闲鱼用户', '卡片消息',
   '我完成了评价', '对方完成了评价', '快给ta一个评价吧～',
-  '卖家已发货', '买家已付款', '买家已确认收货', '等待您发货', '超时未付款，系统关闭了订单',
+  '卖家已发货', '买家已付款', '买家已确认收货', '超时未付款，系统关闭了订单',
 ]);
 
 export function bestName(...names: (string | undefined)[]) {

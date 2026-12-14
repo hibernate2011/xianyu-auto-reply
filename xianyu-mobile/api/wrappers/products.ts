@@ -332,7 +332,7 @@ function normalizeMonitoredItem(raw: Record<string, unknown>): MonitoredItem {
 export async function getMonitoredItems(monitorTaskId?: number, page = 1) {
   const client = await getApiClient();
   const { data, error } = await client.GET('/api/v1/product-monitor/listing-tasks/items', {
-    params: { query: { page, page_size: 50, ai_first: true, monitor_task_id: monitorTaskId } },
+    params: { query: { page, page_size: 50, monitor_task_id: monitorTaskId } },
   });
   if (error) throw await extractError(error);
   assertOk(data);

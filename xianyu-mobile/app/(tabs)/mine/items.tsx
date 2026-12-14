@@ -311,7 +311,7 @@ export default function ItemsScreen() {
             </View>
           ) : items.length > 0 && page >= totalPages && totalPages > 0 ? (
             <Text style={[styles.footerText, { color: c.textMuted }]}>没有更多了</Text>
-          ) : null
+          ) : undefined
         }
       />
 

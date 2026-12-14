@@ -87,20 +87,20 @@ xianyu-mobile/
 
 ### 环境要求
 
-- Node.js v24+
-- npm 11+
-- Android SDK + Java 17
-- MuMu 模拟器（或真机）
+- 推荐 Node.js 24.3+ 和 npm 11。也可以使用 Node.js 22.13+ 的 22.x 版本。
+- 扫码调试使用 Expo Go 58。Android 本地构建还需要 Android SDK Platform 37、Build Tools 37.0.0 和 JDK 17 或更高版本。
 
 ### 开发运行
 
 ```bash
 cd xianyu-mobile
 npm ci
-npx expo start --dev-client
-# 模拟器：adb reverse tcp:8081 tcp:8081
-# 真机：扫码连接 Metro
+npx expo start --go --lan
 ```
+
+手机和电脑连接同一局域网后，使用 Expo Go 58 打开终端中的新二维码。iPhone 上的 Expo Go 和电脑端 Expo CLI 需要登录同一个 Expo 账号。可用 `npx expo whoami` 查看当前账号，用 `npx expo login` 登录。
+
+异地测试时可运行 `npm run tunnel`。开发服务通过隧道提供，后端地址仍须能从手机直接访问。不要公开分享隧道地址或二维码。
 
 ### Release APK 构建
 
@@ -118,6 +118,7 @@ cd /path/to/xianyu-build
 npm ci
 cd android
 ./gradlew assembleRelease
+# 仅打包 ARM64 时，改用 ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
 
 # 4. 产物
 android/app/build/outputs/apk/release/app-release.apk

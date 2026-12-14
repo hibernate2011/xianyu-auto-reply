@@ -238,7 +238,7 @@ export function OrdersPanel({ orders, refreshing, error, onRefresh }: OrdersPane
             tintColor={c.primary}
           />
         }
-        ListEmptyComponent={error ? null : (
+        ListEmptyComponent={error ? undefined : (
           <View style={styles.empty}>
             <Text style={[styles.emptyText, { color: c.textMuted }]}>
               暂无订单

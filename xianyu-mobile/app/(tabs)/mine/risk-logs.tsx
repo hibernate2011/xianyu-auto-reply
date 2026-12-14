@@ -626,7 +626,7 @@ export default function RiskLogsScreen() {
                 没有更多了
               </Text>
             </View>
-          ) : null
+          ) : undefined
         }
         contentContainerStyle={styles.list}
       />

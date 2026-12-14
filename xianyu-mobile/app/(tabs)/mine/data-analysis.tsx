@@ -746,7 +746,7 @@ export default function DataAnalysisScreen() {
                 暂无账号，请先在账号管理中添加
               </Text>
             </View>
-          ) : null
+          ) : undefined
         }
         contentContainerStyle={styles.list}
       />

@@ -309,7 +309,7 @@ export function ItemCardRelationModal({
                   <Text style={[styles.footerText, { color: c.textMuted }]}>
                     没有更多了
                   </Text>
-                ) : null
+                ) : undefined
               }
               renderItem={({ item }) => {
                 const checked = selectedKeys.has(item.unique_key);

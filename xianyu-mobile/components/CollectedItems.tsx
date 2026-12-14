@@ -46,7 +46,7 @@ export function CollectedItems({ taskId }: { taskId?: number }) {
         <Button label="重试" variant="ghost" onPress={() => setRefresh((n) => n + 1)} />
       </View>
     ) : hasMore ? <Button label="加载更多" variant="ghost" onPress={() => setPage(page + 1)} />
-    : !items.length ? <Text style={{ color: c.textMuted }}>暂无采集商品</Text> : null;
+    : !items.length ? <Text style={{ color: c.textMuted }}>暂无采集商品</Text> : undefined;
 
   return (
     <>

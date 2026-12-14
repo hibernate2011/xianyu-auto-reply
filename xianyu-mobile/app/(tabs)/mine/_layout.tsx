@@ -59,7 +59,6 @@ export default function MineStackLayout() {
       <Stack.Screen name="ai-listing-configs" options={{ title: 'AI 配置' }} />
       <Stack.Screen name="scheduled-tasks" options={{ title: '定时任务' }} />
       <Stack.Screen name="data-management" options={{ title: '数据管理' }} />
-      <Stack.Screen name="items" options={{ title: '商品管理' }} />
     </Stack>
   );
 }

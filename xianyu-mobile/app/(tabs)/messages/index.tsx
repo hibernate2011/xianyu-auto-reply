@@ -199,7 +199,7 @@ export default function MessagesScreen() {
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={c.primary} />}
           onEndReached={() => void load('more')}
           onEndReachedThreshold={0.25}
-          ListFooterComponent={loadingMore ? <ActivityIndicator style={styles.loader} color={c.primary} /> : null}
+          ListFooterComponent={loadingMore ? <ActivityIndicator style={styles.loader} color={c.primary} /> : undefined}
           ListEmptyComponent={<EmptyState icon={MessageCircle} title={error ? '收件箱同步失败' : unreadOnly ? '没有未读消息' : '暂无会话'}
             message={error ? '下拉重试' : search ? '试试其他搜索词' : !unreadOnly ? '已有会话同步后会出现在这里' : undefined} />}
           renderItem={({ item }) => (

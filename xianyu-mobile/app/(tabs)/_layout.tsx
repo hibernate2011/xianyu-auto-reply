@@ -1,8 +1,7 @@
 import { Tabs } from 'expo-router';
+import { StackActions } from 'expo-router/react-navigation';
 import { useColorScheme } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-// StackActions 未在 expo-router 顶层导出，从其内置 react-navigation routers 取用
-import { StackActions } from 'expo-router/build/react-navigation/routers';
 import { colors, typography } from '@/lib/theme';
 import { MessageCircle, ClipboardList, ShoppingBag, User } from 'lucide-react-native';
 import { useInboxSync } from '@/hooks/useInboxSync';

@@ -210,11 +210,11 @@ export default function SearchScreen() {
             </Card>
           )}
           ListEmptyComponent={
-            loading ? null : (
+            loading ? undefined : (
               <View style={styles.empty}><Text style={[styles.emptyText, { color: c.textMuted }]}>暂无结果</Text></View>
             )
           }
-          ListFooterComponent={loading ? <ActivityIndicator color={c.primary} style={{ padding: 16 }} /> : null}
+          ListFooterComponent={loading ? <ActivityIndicator color={c.primary} style={{ padding: 16 }} /> : undefined}
           contentContainerStyle={styles.list}
         />
       )}

@@ -159,7 +159,7 @@ export default function AiListingHistoryScreen() {
         ListFooterComponent={
           list.loadingMore ? (
             <Text style={[styles.loadingMore, { color: c.textMuted }]}>加载中...</Text>
-          ) : null
+          ) : undefined
         }
         renderItem={({ item }) => {
           const expanded = expandedId === item.task_id;

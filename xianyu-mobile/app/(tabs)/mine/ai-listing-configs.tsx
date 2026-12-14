@@ -324,7 +324,7 @@ export default function AiListingConfigsScreen() {
         onEndReached={loadMore}
         onEndReachedThreshold={0.3}
         ListFooterComponent={
-          loadingMore ? <Text style={[styles.loadingMore, { color: c.textMuted }]}>加载中...</Text> : null
+          loadingMore ? <Text style={[styles.loadingMore, { color: c.textMuted }]}>加载中...</Text> : undefined
         }
         renderItem={({ item }) => (
           <Card style={styles.card}>

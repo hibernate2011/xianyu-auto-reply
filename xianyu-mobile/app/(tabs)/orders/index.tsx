@@ -560,7 +560,7 @@ export default function OrdersPage() {
             <Text style={[styles.loadingMore, { color: c.textMuted }]}>
               加载中...
             </Text>
-          ) : null
+          ) : undefined
         }
         contentContainerStyle={styles.listContent}
       />

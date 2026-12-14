@@ -25,3 +25,16 @@ allprojects {
 
 apply plugin: "expo-root-project"
 apply plugin: "com.facebook.react.rootproject"
+
+// Keep Ninja object paths below the Windows path limit in nested checkouts.
+if (System.getProperty('os.name').startsWith('Windows')) {
+  subprojects { module ->
+    if (module.name in ['react-native-worklets', 'react-native-reanimated', 'react-native-gesture-handler']) {
+      module.pluginManager.withPlugin('com.android.library') {
+        module.android.externalNativeBuild.cmake.buildStagingDirectory =
+            rootProject.file(".cxx/${module.name - 'react-native-'}")
+        module.android.defaultConfig.externalNativeBuild.cmake.arguments '-DCMAKE_OBJECT_PATH_MAX=230'
+      }
+    }
+  }
+}

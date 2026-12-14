@@ -152,7 +152,7 @@ export default function BlacklistScreen() {
           ListFooterComponent={
             personalLoadingMore ? (
               <Text style={[styles.loadingMore, { color: c.textMuted }]}>加载中...</Text>
-            ) : null
+            ) : undefined
           }
           renderItem={({ item }) => (
             <Pressable onLongPress={() => handleDelete(item)} delayLongPress={400}>

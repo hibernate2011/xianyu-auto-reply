@@ -92,10 +92,18 @@ android {
     compileSdk rootProject.ext.compileSdkVersion
 
     namespace 'com.xianyu.mobile'
+    // Shorten the CMake prefix so generated gesture-handler objects can be hashed.
+    if (System.getProperty('os.name').startsWith('Windows')) {
+        def checkoutId = Integer.toHexString(rootDir.absolutePath.hashCode())
+        externalNativeBuild.cmake.buildStagingDirectory = new File(gradle.gradleUserHomeDir, "cxx/${checkoutId}")
+    }
     defaultConfig {
         applicationId 'com.xianyu.mobile'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
+        if (System.getProperty('os.name').startsWith('Windows')) {
+            externalNativeBuild.cmake.arguments '-DCMAKE_OBJECT_PATH_MAX=258'
+        }
         versionCode 12
         versionName "1.0.12"
 
@@ -120,7 +128,7 @@ android {
             def enableShrinkResources = findProperty('android.enableShrinkResourcesInReleaseBuilds') ?: 'false'
             shrinkResources enableShrinkResources.toBoolean()
             minifyEnabled enableMinifyInReleaseBuilds
-            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
             def enablePngCrunchInRelease = findProperty('android.enablePngCrunchInReleaseBuilds') ?: 'true'
             crunchPngs enablePngCrunchInRelease.toBoolean()
         }

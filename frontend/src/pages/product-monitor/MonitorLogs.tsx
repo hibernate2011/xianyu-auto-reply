@@ -33,6 +33,30 @@ const STATUS_LABELS: Record<string, { text: string; cls: string }> = {
   failed: { text: '失败', cls: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400' },
 }
 
+function LogMessage({ message }: { message?: string | null }) {
+  const [expanded, setExpanded] = useState(false)
+  if (!message) return <>-</>
+  const [firstLine] = message.split('\n', 1)
+  const canExpand = firstLine !== message || firstLine.length > 30
+  return (
+    <div className="min-w-[260px] max-w-[420px] whitespace-normal text-left leading-6">
+      <div className={expanded ? 'whitespace-pre-wrap break-words' : 'line-clamp-2'} title={message}>
+        {expanded ? message : firstLine}
+      </div>
+      {canExpand && (
+        <button
+          type="button"
+          className="inline-flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:underline"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? <>收起<ChevronUp size={14} /></> : <>展开说明<ChevronDown size={14} /></>}
+        </button>
+      )}
+    </div>
+  )
+}
+
 export function MonitorLogs() {
   const { addToast } = useUIStore()
 
@@ -517,7 +541,7 @@ export function MonitorLogs() {
                       <td className="whitespace-nowrap">
                         <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs ${statusInfo.cls}`}>{statusInfo.text}</span>
                       </td>
-                      <td className="max-w-[260px]"><span className="truncate block" title={item.message || ''}>{item.message || '-'}</span></td>
+                      <td><LogMessage message={item.message} /></td>
                     </tr>
                   )
                 })

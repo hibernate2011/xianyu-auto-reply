@@ -7736,6 +7736,18 @@
             "description": "每页条数"
           },
           {
+            "name": "ai_first",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "优先按 AI 推荐置信度降序",
+              "default": false,
+              "title": "Ai First"
+            },
+            "description": "优先按 AI 推荐置信度降序"
+          },
+          {
             "name": "monitor_task_id",
             "in": "query",
             "required": false,

@@ -1,5 +1,7 @@
 """Shared, account-scoped mobile conversation and order metadata."""
-from sqlalchemy import and_, case, func, or_, select
+import re
+
+from sqlalchemy import and_, case, func, or_, select, tuple_
 
 from common.models.auto_reply_message_log import XYAutoReplyMessageLog as Log
 from common.models.xy_catalog_item import XYCatalogItem as Item
@@ -8,6 +10,7 @@ from common.models.xy_order import XYOrder as Order
 from common.utils.xianyu_official_accounts import SYSTEM_NOTIFICATION_USER_IDS, is_xianyu_system_notification_user
 
 
+_NOTICE = re.compile(r"(?:[你您]有(?:一|\d+)条新消息|买家已拍下[，,]?\s*(?:待付款|等待付款))[！!。]?")
 _INVALID_NICK_SET = {
     "交易消息", "系统消息", "卡片消息",
     "我完成了评价", "对方完成了评价", "快给ta一个评价吧～",
@@ -30,12 +33,43 @@ def valid_name(value) -> bool:
     name = str(value or "").strip()
     return bool(clean_id(name) and not clean_id(name).isdigit()
                 and name not in {"系统", "未知用户", "买家", "闲鱼用户"}
-                and name not in _INVALID_NICK_SET and not (name.startswith("[") and name.endswith("]")))
+                and not _NOTICE.fullmatch(name) and name not in _INVALID_NICK_SET
+                and not (name.startswith("[") and name.endswith("]")))
 
 
 def best_name(*values) -> str:
     names = (str(v).strip() for v in values if valid_name(v))
     return max(names, key=lambda name: "*" not in name, default="")[:255]
+
+
+async def resolve_order_names(db, owner_id, conversations):
+    """Look up missing or masked names for one inbox page in a single query."""
+    pairs = set()
+    for row, account_id in conversations:
+        peer = buyer_key(row.buyer_id)
+        name = best_name(row.buyer_name)
+        if peer and (not name or "*" in name):
+            pairs.update(((account_id, peer), (account_id, peer + "@goofish")))
+    if not pairs:
+        return {}
+
+    recent = select(
+        Order.account_id, Order.buyer_id, Order.buyer_fish_nick, Order.buyer_nick,
+        func.row_number().over(
+            partition_by=(Order.account_id, Order.buyer_id),
+            order_by=(func.coalesce(Order.placed_at, Order.created_at).desc(), Order.id.desc()),
+        ).label("position"),
+    ).where(
+        Order.owner_id == owner_id, tuple_(Order.account_id, Order.buyer_id).in_(pairs),
+        or_(Order.buyer_fish_nick != "", Order.buyer_nick != ""),
+    ).subquery()
+    names = {}
+    for account_id, buyer, fish_nick, nick, _ in await db.execute(
+        select(recent).where(recent.c.position <= 20).order_by(recent.c.position)
+    ):
+        key = (account_id, buyer_key(buyer))
+        names[key] = best_name(names.get(key), fish_nick, nick)
+    return names
 
 
 def title(value, item_id="") -> str:

@@ -24,6 +24,7 @@ from common.models.notification_channel import NotificationChannel
 from common.models.user import User
 from common.models.xy_account import XYAccount
 from common.services.listing_monitor_category_access import ensure_category_accessible
+from common.services.listing_monitor_filters import ListingTextFilter
 from common.services.listing_monitor_item_query_service import (
     LISTING_MONITOR_PAGE_SIZES,
     ListingMonitorItemQueryService,
@@ -55,6 +56,7 @@ def _task_to_dict(task: ListingMonitorTask) -> Dict[str, Any]:
         "category_id": task.category_id,
         "monitor_type": task.monitor_type,
         "keyword": task.keyword,
+        "purchase_requirement": task.purchase_requirement,
         "price_min": float(task.price_min) if task.price_min is not None else None,
         "price_max": float(task.price_max) if task.price_max is not None else None,
         "publish_days": task.publish_days,
@@ -169,6 +171,12 @@ class ListingMonitorService(ListingMonitorItemQueryService):
                 raise ValueError("商品关键字长度不能超过200个字符")
             payload["keyword"] = keyword
 
+        if "purchase_requirement" in data or not partial:
+            requirement = (data.get("purchase_requirement") or "").strip()
+            if len(requirement) > 2000:
+                raise ValueError("购买需求不能超过2000个字符")
+            payload["purchase_requirement"] = requirement or None
+
         # 价格区间
         price_min = _to_decimal(data["price_min"]) if "price_min" in data else None
         price_max = _to_decimal(data["price_max"]) if "price_max" in data else None
@@ -235,6 +243,8 @@ class ListingMonitorService(ListingMonitorItemQueryService):
                         cleaned.append(value)
                 if len(cleaned) > 30:
                     raise ValueError(f"{label}最多配置30项")
+                if field == "include_keywords":
+                    ListingTextFilter(cleaned)  # 保存前使用与调度器相同的正则校验
                 payload[field] = cleaned
 
         if "min_seller_credit_level" in data or not partial:

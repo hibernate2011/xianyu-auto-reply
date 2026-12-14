@@ -4,6 +4,8 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
+import re2
+
 
 CREDIT_LABELS = {
     1: "信用较差",
@@ -24,14 +26,64 @@ def normalize_keywords(values: Iterable[Any] | None) -> list[str]:
     return result
 
 
+def listing_description(item: dict[str, Any]) -> str:
+    """优先使用详情正文，搜索结果有描述时也可直接用于筛选。"""
+    detail = (item.get("detail") or {}).get("itemDO") or {}
+    search = (item.get("raw_main") or {}).get("exContent") or {}
+    detail_params = search.get("detailParams") or {}
+    for source in (detail, search, detail_params):
+        if isinstance(source, dict):
+            for field in ("desc", "description", "descText", "itemDesc"):
+                value = source.get(field)
+                if isinstance(value, str) and value.strip():
+                    return value
+    return ""
+
+
+class ListingTextFilter:
+    """每个任务编译一次包含规则。排除词仍只按标题原文匹配。"""
+
+    def __init__(self, include: Iterable[str], exclude: Iterable[str] = ()):
+        self.exclude = [word.casefold() for word in normalize_keywords(exclude)]
+        self.words: list[str] = []
+        self.patterns = []
+        # 使用 RE2，避免用户提交的嵌套量词造成灾难性回溯。
+        options = re2.Options()
+        options.case_sensitive = False
+        options.log_errors = False
+        for index, word in enumerate(normalize_keywords(include), 1):
+            if not word.startswith("re:"):
+                self.words.append(word.casefold())
+                continue
+            pattern = word[3:].strip()
+            if not pattern:
+                raise ValueError(f"必须包含关键词第 {index} 项的正则表达式不能为空")
+            try:
+                self.patterns.append(re2.compile(pattern, options=options))
+            except re2.error as exc:
+                reason = exc.args[0]
+                if isinstance(reason, bytes):
+                    reason = reason.decode("utf-8", errors="replace")
+                raise ValueError(f"必须包含关键词第 {index} 项的正则表达式无效（RE2）：{reason}") from exc
+
+    def excludes_title(self, item: dict[str, Any]) -> bool:
+        title = str(item.get("title") or "").casefold()
+        return any(word in title for word in self.exclude)
+
+    def matches_include(self, item: dict[str, Any]) -> bool:
+        if not self.words and not self.patterns:
+            return True
+        # 分开匹配，防止正则跨越标题与描述的边界，缺失字段不参与匹配。
+        fields = [text for text in (str(item.get("title") or ""), listing_description(item)) if text]
+        folded = [text.casefold() for text in fields]
+        return all(any(word in text for text in folded) for word in self.words) and all(
+            any(pattern.search(text) for text in fields) for pattern in self.patterns
+        )
+
+
 def matches_text_filters(item: dict[str, Any], include: Iterable[str], exclude: Iterable[str]) -> bool:
-    """只按商品标题筛选；包含词为 AND，排除词为 OR，不区分英文大小写。"""
-    haystack = str(item.get("title") or "").casefold()
-    include_words = [word.casefold() for word in normalize_keywords(include)]
-    exclude_words = [word.casefold() for word in normalize_keywords(exclude)]
-    return all(word in haystack for word in include_words) and not any(
-        word in haystack for word in exclude_words
-    )
+    filters = ListingTextFilter(include, exclude)
+    return not filters.excludes_title(item) and filters.matches_include(item)
 
 
 def extract_free_shipping(detail: dict[str, Any] | None) -> bool | None:
@@ -94,6 +146,8 @@ def enrich_from_detail(item: dict[str, Any], detail: dict[str, Any] | None) -> d
 
 __all__ = [
     "CREDIT_LABELS",
+    "ListingTextFilter",
+    "listing_description",
     "enrich_from_detail",
     "extract_free_shipping",
     "extract_seller_credit",

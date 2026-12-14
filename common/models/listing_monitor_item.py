@@ -14,6 +14,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -51,6 +52,7 @@ class ListingMonitorItem(TimestampMixin, Base):
         # 下单去重 has_owner_ordered_item：按 item_id + is_ordered 查（item_id 原仅为联合唯一键非最左列）
         Index("idx_lmi_item_ordered", "item_id", "is_ordered"),
         # 前端列表分页：owner_id 过滤 + 按 publish_time 排序
+        Index("idx_lmi_owner_ai", "owner_id", "ai_score", "publish_time", "id"),
         Index("idx_lmi_owner_publish", "owner_id", "publish_time"),
         # 「采集商品自动下单」按用户配额取数：owner_id + is_ordered=0 + created_at>=窗口 + order_attempts<上限
         Index(
@@ -70,6 +72,7 @@ class ListingMonitorItem(TimestampMixin, Base):
     item_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="闲鱼商品ID")
     title: Mapped[str | None] = mapped_column(String(500), comment="商品标题")
     price: Mapped[str | None] = mapped_column(String(32), comment="商品价格（展示文本）")
+    ai_score: Mapped[float | None] = mapped_column(Float, comment="AI 推荐置信度，未推荐或未判断为空")
     area: Mapped[str | None] = mapped_column(String(120), comment="商品所在地区")
     pic_url: Mapped[str | None] = mapped_column(String(1000), comment="商品主图URL")
     seller_id: Mapped[str | None] = mapped_column(String(120), comment="卖家ID（搜索返回，可能为加密串）")

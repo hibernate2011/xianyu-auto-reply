@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from unicodedata import normalize
 from urllib.parse import quote
 
 import aiohttp
+
+from common.services.listing_monitor_filters import listing_description
 
 
 _ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
@@ -19,7 +22,8 @@ _CHOICES = {
     "skip": "商品不匹配、信息不足、能否直拍不明确，或有其他明确理由不推荐。",
 }
 _RULES = (
-    "你代表买家筛选闲鱼商品。结合任务关键词、预算、包含词、排除词和商品的标题、详情及标价，"
+    "你代表买家筛选闲鱼商品。根据任务中的购买需求确定目标商品和具体要求，未提供购买需求时依据搜索关键词、包含词和排除词。"
+    "预算以任务的最低价和最高价为准，空值表示该端不限。结合商品的标题、详情及标价，"
     "判断发布者是否真的在出售符合需求的商品，并允许按标价直拍。"
     "结合语境辨别“收”“求”“蹲”“回收”等求购表述；“已收”“自用转出”或物品本身含“收藏”"
     "等字样不能单独作为求购依据。仅提及所需商品、出售配件、租赁、定金或展示帖均不符合。"
@@ -53,25 +57,12 @@ def recommendation_price_changed(price: str, previous_price: str | None) -> bool
     return current != "" and current != _price_key(previous_price)
 
 
-def listing_description(item: dict[str, Any]) -> str:
-    detail = (item.get("detail") or {}).get("itemDO") or {}
-    search = (item.get("raw_main") or {}).get("exContent") or {}
-    detail_params = search.get("detailParams") or {}
-    for source in (detail, search, detail_params):
-        if isinstance(source, dict):
-            for field in ("desc", "description", "descText", "itemDesc"):
-                value = source.get(field)
-                if isinstance(value, str) and value.strip():
-                    return value
-    return ""
-
-
 async def decide_monitor_items(
     api_key: str,
     requirements: dict[str, Any],
     items: dict[str, dict],
-) -> tuple[dict[str, float], int]:
-    """用一次请求提交每件商品的独立问题，返回获推荐商品的概率及有效回答数。"""
+) -> tuple[dict[str, float | None], Counter[str]]:
+    """仅返回有效判断。推荐为置信度，明确不推荐为 None，未回答的商品不覆盖历史结果。"""
     questions = {}
     for item_id, item in items.items():
         listing = {
@@ -110,8 +101,8 @@ async def decide_monitor_items(
     answers = data.get("answers") if isinstance(data, dict) else None
     if not isinstance(answers, dict):
         raise MonitorDecisionError("OpenRouter 未返回有效的商品判断结果")
-    recommendations = {}
-    answered = 0
+    decisions: dict[str, float | None] = {}
+    counts = Counter()
     for item_id in items:
         answer = answers.get(item_id)
         if not isinstance(answer, dict) or answer.get("type") != "choice":
@@ -123,10 +114,9 @@ async def decide_monitor_items(
         probability = probabilities.get(choice) if isinstance(probabilities, dict) else answer.get("confidence")
         if type(probability) not in (int, float) or not 0 <= probability <= 1:
             continue
-        answered += 1
-        if choice == "recommend":
-            recommendations[item_id] = probability
-    return recommendations, answered
+        counts[choice] += 1
+        decisions[item_id] = probability if choice == "recommend" else None
+    return decisions, counts
 
 
 def format_recommended_items(items: dict[str, dict], recommendations: dict[str, float]) -> str:

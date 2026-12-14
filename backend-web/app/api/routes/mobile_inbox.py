@@ -21,7 +21,7 @@ from common.db.redis_client import get_redis_client
 from common.models.mobile_inbox import MobileConversation as Conversation, MobilePushDevice
 from common.models.user import User
 from common.models.xy_account import XYAccount
-from common.services.conversation_info import buyer_key, best_name
+from common.services.conversation_info import buyer_key, best_name, resolve_order_names
 from common.services.mobile_inbox import (
     inbox_channel, lock_conversation, now_ms, publish_inbox_change, read_inbox_conversation,
 )
@@ -33,13 +33,14 @@ _ACCOUNT_JOIN = and_(XYAccount.id == Conversation.account_pk, XYAccount.owner_id
 _PUSH_TOKEN = re.compile(r"(?:Expo|Exponent)PushToken\[[A-Za-z0-9_-]{10,100}\]")
 
 
-def serialize_conversation(row: Conversation, account_id: str, account_name: str) -> dict:
+def serialize_conversation(row: Conversation, account_id: str, account_name: str, order_names: dict) -> dict:
+    peer = buyer_key(row.buyer_id)
     return {
         "accountId": account_id,
         "accountName": account_name,
         "cid": row.cid,
-        "otherUserId": buyer_key(row.buyer_id),
-        "otherUserName": best_name(row.buyer_name),
+        "otherUserId": peer,
+        "otherUserName": best_name(row.buyer_name, order_names.get((account_id, peer))),
         "itemId": row.item_id or "",
         "otherUserAvatar": row.avatar,
         "itemTitle": row.item_title,
@@ -106,8 +107,10 @@ async def list_inbox(
             .join(XYAccount, _ACCOUNT_JOIN).where(*conditions)
             .order_by(Conversation.last_time.desc(), Conversation.id.desc()).limit(limit + 1))).all()
     page = rows[:limit]
+    names = await resolve_order_names(db, current_user.id, ((row, key) for row, key, _, _ in page))
     return {
-        "conversations": [serialize_conversation(row, key, remark or name or key) for row, key, remark, name in page],
+        "conversations": [serialize_conversation(row, key, remark or name or key, names)
+                          for row, key, remark, name in page],
         "nextCursor": f"{page[-1][0].last_time}:{page[-1][0].id}" if len(rows) > limit else None,
     }
 
@@ -120,7 +123,8 @@ async def inbox_conversation(account_id: str, cid: str, current_user: ActiveUser
     if row is None:
         raise HTTPException(404, "该账号的会话不可用")
     conversation, remark, name = row
-    return serialize_conversation(conversation, account_id, remark or name or account_id)
+    names = await resolve_order_names(db, current_user.id, [(conversation, account_id)])
+    return serialize_conversation(conversation, account_id, remark or name or account_id, names)
 
 
 class ReadRequest(BaseModel):

@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from urllib.parse import quote
 
 from loguru import logger
-from sqlalchemy import delete, select
+from sqlalchemy import bindparam, delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
@@ -26,7 +27,6 @@ from app.services.scheduler.listing_monitor_ai import (
     MonitorDecisionError,
     decide_monitor_items,
     format_recommended_items,
-    listing_description,
     recommendation_price_changed,
 )
 from common.db.session import async_session_maker
@@ -38,8 +38,9 @@ from common.models.xy_account import XYAccount
 from common.services.account_cooldown import DEFAULT_COOLDOWN_SECONDS, account_cooldown_manager
 from common.services.listing_monitor_dedup import has_owner_ordered_item
 from common.services.listing_monitor_filters import (
+    ListingTextFilter,
     enrich_from_detail,
-    matches_text_filters,
+    listing_description,
 )
 from common.services.notification_dispatcher import send_monitor_ai_notification, send_monitor_item_notification
 from common.services.notification_types import (
@@ -93,6 +94,41 @@ _ITEM_FIELD_LIMITS = {
     "tags": 500,
     "target_url": 1000,
 }
+
+
+def _ai_requirements(task: ListingMonitorTask) -> dict:
+    requirement = (task.purchase_requirement or "").strip()
+    conditions = {"购买需求": requirement} if requirement else {
+        "搜索关键词": task.keyword,
+        "包含词": task.include_keywords or [],
+        "排除词": task.exclude_keywords or [],
+    }
+    return {
+        **conditions,
+        "最低价": str(task.price_min) if task.price_min is not None else None,
+        "最高价": str(task.price_max) if task.price_max is not None else None,
+    }
+
+
+def _new_item_notice_summary(channels: List[NotificationChannel], item_count: int, sent: int) -> str:
+    if not item_count:
+        return "无新增商品，跳过上新通知"
+    enabled = invalid = 0
+    for channel in channels:
+        try:
+            config = parse_notification_config(channel.config_payload)
+            types, _ = resolve_stored_notification_types(config.get("notify_types"))
+            if "monitor" in types:
+                enabled += 1
+        except ValueError:
+            invalid += 1
+    if enabled:
+        summary = f"上新通知发往 {enabled} 个渠道，成功 {sent} 次，失败 {item_count * enabled - sent} 次"
+    else:
+        summary = "无有效渠道启用上新通知，本轮未发送"
+    if invalid:
+        summary += f"，另有 {invalid} 个渠道配置无效"
+    return summary
 
 
 def _truncate(value: Optional[str], max_len: int) -> Optional[str]:
@@ -528,7 +564,7 @@ class ListingMonitorTaskService:
 
                 if not page_result:
                     page_failed = True
-                    message = f"第{page}页所有账号调用失败"
+                    message = f"第{page}页采集失败，所有账号均不可用或调用失败，本轮有{len(cooled_this_run)}个账号进入冷却"
                     logger.warning(f"【{self.task_name}】监控任务 {task.id} {message}")
                     break
 
@@ -547,26 +583,36 @@ class ListingMonitorTaskService:
                 status = "partial" if pages_collected > 0 else "failed"
 
         fetched_count = len(all_items)
-        matched_items = await self._filter_items(task, all_items, accounts, task_proxy)
+        rejected = Counter()
+        matched_items = await self._filter_items(task, all_items, accounts, task_proxy, rejected=rejected)
         matched_count = len(matched_items)
         inserted_count, updated_count, new_items = await self._upsert_items(task, matched_items)
         channels = await self._load_notification_channels(task) if matched_items else []
         notified_count = await self._notify_new_items(task, new_items, channels)
         ai_summary = await self._notify_ai_items(task, matched_items, accounts, task_proxy, channels)
 
-        if status == "success" and not message:
-            message = (
-                f"采集{pages_collected}页，获取{fetched_count}，筛选匹配{matched_count}，"
-                f"新增{inserted_count}，更新{updated_count}，通知成功{notified_count}次"
-            )
-        if ai_summary:
-            message = "；".join(filter(None, (message, ai_summary)))
+        lines = [message] if message else []
+        if pages_collected:
+            lines.append(f"采集 {pages_collected}/{max(task.collect_pages, 1)} 页，获取 {fetched_count} 条，匹配 {matched_count} 条")
+            if rejected:
+                reasons = "，".join(f"{reason} {count} 条" for reason, count in rejected.items())
+                lines.append(f"筛除 {rejected.total()} 条（{reasons}）")
+            if matched_count:
+                duplicates = matched_count - inserted_count - updated_count
+                lines.append(f"入库前去重 {duplicates} 条，新增 {inserted_count} 件，更新 {updated_count} 件")
+                if not channels:
+                    lines.append("无可用通知渠道，跳过上新通知和 AI 推荐")
+                else:
+                    lines.append(_new_item_notice_summary(channels, len(new_items), notified_count))
+                    lines.append(ai_summary)
+            else:
+                lines.append("无匹配商品，跳过入库、上新通知和 AI 推荐")
 
         # 本次用过远程过风控则在日志说明中体现，便于在监控日志页直接看到效果
         if remote_risk_passed or remote_risk_failed or remote_risk_limited:
-            message = f"{message}；远程过风控成功{remote_risk_passed}次、失败{remote_risk_failed}次"
+            lines.append(f"远程过风控成功{remote_risk_passed}次、失败{remote_risk_failed}次")
             if remote_risk_limited:
-                message = f"{message}（已达本次上限{_MAX_REMOTE_RISK_CALLS_PER_RUN}次，其余账号按冷却换号处理）"
+                lines[-1] += f"（已达本次上限{_MAX_REMOTE_RISK_CALLS_PER_RUN}次，其余账号按冷却换号处理）"
 
         await self._write_log(
             task=task,
@@ -577,7 +623,7 @@ class ListingMonitorTaskService:
             inserted=inserted_count,
             updated=updated_count,
             status=status,
-            message=message,
+            message="\n".join(lines),
             trigger_type=trigger_type,
         )
         await self._update_last_run(task.id)
@@ -593,40 +639,47 @@ class ListingMonitorTaskService:
         items: List[dict],
         accounts: List[XYAccount],
         proxy: Optional[str],
+        *,
+        rejected: Counter[str] | None = None,
     ) -> List[dict]:
-        """标题词本地筛选；地区/包邮/个人卖家已由闲鱼官方搜索请求筛选。"""
-        cheap_matches = [
-            item
-            for item in items
-            if matches_text_filters(item, task.include_keywords or [], task.exclude_keywords or [])
-        ]
-        # 包邮由 searchFilter:filterFreePostage 在搜索阶段完成；信用没有稳定的
-        # PC 搜索参数，因此读取闲鱼官方详情字段进行二次确认。
-        if task.free_shipping_only:
-            for item in cheap_matches:
-                item["is_free_shipping"] = True
-        needs_detail = bool(task.min_seller_credit_level)
-        if not needs_detail:
-            return cheap_matches
-        if not accounts:
-            logger.warning("【{}】任务 {} 需要详情筛选但无可用账号，结果按不匹配处理", self.task_name, task.id)
-            return []
-
+        """先检查搜索结果，包含词未满足时与卖家信用筛选共用一次详情查询。"""
+        if rejected is None:
+            rejected = Counter()
+        filters = ListingTextFilter(task.include_keywords or [], task.exclude_keywords or [])
         matched: List[dict] = []
-        for item in cheap_matches:
-            detail = await self._get_item_detail(
-                str(item["item_id"]), accounts, proxy, cache_owner_id=task.owner_id
-            )
-            if detail is None:
+        for item in items:
+            if filters.excludes_title(item):
+                rejected["标题命中排除词"] += 1
                 continue
+            if task.free_shipping_only:
+                item["is_free_shipping"] = True
+            if not task.min_seller_credit_level and filters.matches_include(item):
+                matched.append(item)
+                continue
+
+            detail = item.get("detail")
+            if not detail:
+                if not accounts:
+                    rejected["无账号可查询详情"] += 1
+                    continue
+                detail = await self._get_item_detail(
+                    str(item["item_id"]), accounts, proxy, cache_owner_id=task.owner_id
+                )
+                await asyncio.sleep(0.15)
+                if not detail:
+                    rejected["未获取到详情"] += 1
+                    continue
             enriched = enrich_from_detail(item, detail)
+            if not filters.matches_include(enriched):
+                rejected["未满足包含词"] += 1
+                continue
             if task.min_seller_credit_level and (
                 enriched.get("seller_credit_level") is None
                 or int(enriched["seller_credit_level"]) < int(task.min_seller_credit_level)
             ):
+                rejected["卖家信用未知或不足"] += 1
                 continue
             matched.append(enriched)
-            await asyncio.sleep(0.15)
         return matched
 
     async def _get_item_detail(
@@ -692,6 +745,8 @@ class ListingMonitorTaskService:
                 row = existing_map.get(item_id)
                 if row:
                     row.title = fields["title"]
+                    if row.price != fields["price"]:
+                        row.ai_score = None
                     row.price = fields["price"]
                     row.area = fields["area"]
                     row.pic_url = fields["pic_url"]
@@ -842,6 +897,29 @@ class ListingMonitorTaskService:
                     success_count += 1
         return success_count
 
+    @staticmethod
+    async def _save_ai_scores(task, prices: dict[str, str], decisions: dict[str, float | None]) -> None:
+        """只更新本任务、本轮价格匹配的商品，避免慢响应覆盖变价后的记录。"""
+        if not decisions:
+            return
+        table = ListingMonitorItem.__table__
+        stmt = (
+            table.update()
+            .where(
+                table.c.monitor_task_id == task.id,
+                table.c.owner_id == task.owner_id,
+                table.c.item_id == bindparam("target_id"),
+                func.coalesce(table.c.price, "") == bindparam("target_price"),
+            )
+            .values(ai_score=bindparam("score"))
+        )
+        async with async_session_maker() as session:
+            await session.execute(stmt, [
+                {"target_id": item_id, "target_price": prices[item_id], "score": score}
+                for item_id, score in decisions.items()
+            ])
+            await session.commit()
+
     async def _notify_ai_items(
         self,
         task: ListingMonitorTask,
@@ -865,7 +943,7 @@ class ListingMonitorTaskService:
             except ValueError:
                 logger.warning("跳过配置无效的 AI 商品购买推荐渠道：channel_id={}", channel.id)
         if not destinations:
-            return ""
+            return "AI 推荐已跳过，没有为此任务启用 AI 推荐的有效渠道"
 
         candidates = {str(item["item_id"]): item for item in matched_items}
         prices = {
@@ -899,18 +977,27 @@ class ListingMonitorTaskService:
         pending_ids = set().union(*pending_by_channel.values())
         candidates = {item_id: item for item_id, item in candidates.items() if item_id in pending_ids}
         if not candidates:
-            return "AI 商品购买推荐已跳过，本轮无新商品或变价商品"
+            return f"AI 推荐已跳过，{len(prices)} 件商品均已推送且未检测到价格变化"
+
+        requirements = _ai_requirements(task)
+        source = "购买需求" if "购买需求" in requirements else "关键词条件"
+        low, high = requirements["最低价"], requirements["最高价"]
+        summary = (
+            f"AI 依据{source}判断，最低价 {low or '不限'}，最高价 {high or '不限'}。"
+            f"待判断 {len(candidates)} 件，已推送且未检测到变价 {len(prices) - len(candidates)} 件"
+        )
 
         try:
             async with async_session_maker() as session:
                 personal_key = await get_monitor_openrouter_key(session, task.owner_id)
         except SQLAlchemyError:
-            return "AI 商品购买推荐未执行，读取用户 OpenRouter API Key 失败"
+            return f"{summary}\nAI 未执行，读取用户 OpenRouter API Key 失败"
         api_key = personal_key or get_settings().openrouter_api_key.strip()
         if not api_key:
-            return "AI 商品购买推荐未执行，请在通知渠道配置 OpenRouter API Key"
+            return f"{summary}\nAI 未执行，请在通知渠道配置 OpenRouter API Key"
 
         # 在有限时间内补齐详情；拿不到详情的商品仍提交标题等已有数据，由模型判断证据是否充分。
+        detail_note = ""
         try:
             async with asyncio.timeout(20):
                 for item_id, item in candidates.items():
@@ -921,22 +1008,37 @@ class ListingMonitorTaskService:
                         candidates[item_id] = {**item, "detail": detail}
                     await asyncio.sleep(0.15)
         except TimeoutError:
+            detail_note = "详情补查超时，"
             logger.info("监控任务 {} 补查商品详情超时，使用本轮已获取的信息", task.id)
         except Exception:
+            detail_note = "详情补查异常，"
             logger.warning("监控任务 {} 补查商品详情失败，使用本轮已获取的信息", task.id)
 
-        requirements = {
-            "搜索关键词": task.keyword,
-            "最低价": str(task.price_min) if task.price_min is not None else None,
-            "最高价": str(task.price_max) if task.price_max is not None else None,
-            "包含词": task.include_keywords or [],
-            "排除词": task.exclude_keywords or [],
-        }
+        missing = sum(not listing_description(item) for item in candidates.values())
+        if missing or detail_note:
+            summary += f"\n{detail_note}{missing} 件缺少商品描述，使用已有信息判断"
         try:
-            recommendations, answered = await decide_monitor_items(api_key, requirements, candidates)
+            decisions, counts = await decide_monitor_items(api_key, requirements, candidates)
         except MonitorDecisionError as exc:
-            return f"AI 商品购买推荐失败，{exc}"
+            return f"{summary}\nAI 商品购买推荐失败，{exc}"
 
+        recommendations = {key: score for key, score in decisions.items() if score is not None}
+        try:
+            await self._save_ai_scores(task, prices, decisions)
+        except SQLAlchemyError:
+            logger.exception("监控任务 {} 保存 AI 推荐分数失败", task.id)
+            summary += "\n保存 AI 推荐分数失败"
+
+        summary += (
+            f"\nAI 有效判断 {counts.total()}/{len(candidates)} 件，推荐 {counts['recommend']} 件，"
+            f"求购 {counts['wanted']} 件，不可直拍 {counts['contact_first']} 件，"
+            f"其他不推荐 {counts['skip']} 件，无有效结果 {len(candidates) - counts.total()} 件"
+        )
+        if not recommendations:
+            return f"{summary}\n没有推荐商品，未发送 AI 通知"
+
+        qualified = set()
+        attempted = 0
         notified_count = 0
         for channel, threshold in destinations:
             selected = {
@@ -945,12 +1047,22 @@ class ListingMonitorTaskService:
             }
             if not selected:
                 continue
+            qualified.update(selected)
+            attempted += 1
             try:
                 if await self._send_ai_recommendations(task, channel, candidates, selected, prices):
                     notified_count += 1
             except SQLAlchemyError:
                 logger.exception("监控任务 {} 渠道 {} 处理商品推荐记录失败", task.id, channel.id)
-        return f"AI 商品购买推荐有效判断 {answered}/{len(candidates)} 件，通知成功 {notified_count} 条"
+        thresholds = sorted({threshold for _, threshold in destinations})
+        threshold_text = f"{thresholds[0]}%" if len(thresholds) == 1 else f"{thresholds[0]}% 至 {thresholds[-1]}%"
+        summary += (
+            f"\nAI 推荐渠道 {len(destinations)} 个，置信度须高于各渠道阈值（{threshold_text}）。"
+            f"通过至少一个待推送渠道的阈值 {len(qualified)} 件，未通过 {len(recommendations) - len(qualified)} 件"
+        )
+        if not attempted:
+            return f"{summary}，未发送 AI 通知"
+        return f"{summary}\nAI 通知成功 {notified_count} 条，跳过或未确认成功 {attempted - notified_count} 条（每渠道合并一条）"
 
     async def _send_ai_recommendations(
         self,

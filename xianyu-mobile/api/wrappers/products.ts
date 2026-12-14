@@ -46,12 +46,16 @@ export interface NewListingTask {
 }
 
 export interface MonitoredItem {
+  recordId: string;
+  pic_url: string;
+  seller_nick: string;
+  area: string;
+  tags: string;
+  publish_time: string;
+  monitor_task_keyword: string;
   item_id: string;
   title: string;
   price: string;
-  status: string;
-  /** 商品所属账号（改价等卖家操作需要）；采集接口未返回时为 undefined */
-  cookie_id?: string;
 }
 
 /** 卡券类型枚举：固定文字/批量数据/API接口/图片 */
@@ -248,15 +252,22 @@ function normalizeTask(raw: Record<string, unknown>): ListingTask {
  *
  * 后端分页查询（GET /api/v1/product-monitor/listing-tasks），响应包在 ApiResponse 里，
  * 内部 data 可能是 `{ data: [...], total }` 也可能是裸数组，两种都兼容。
- * 这里取首页（page_size 较大）以便一次性拿到全部任务用于展示。
+ * 后端仅接受 10/20/50/100，按最大页长加载，避免任务列表被截断。
  */
-export async function getListingTasks(): Promise<ListingTask[]> {
+export async function getListingTasks(activeOnly = false): Promise<ListingTask[]> {
   const client = await getApiClient();
-  const { data } = (await (client.GET as any)(
-    '/api/v1/product-monitor/listing-tasks',
-    { params: { query: { page: 1, page_size: 200 } } },
-  )) as { data?: unknown; error?: unknown };
-  return extractArray<ListingTask>(data, normalizeTask);
+  const tasks: ListingTask[] = [];
+  let pages = 1;
+  for (let page = 1; page <= pages; page++) {
+    const { data, error } = await client.GET('/api/v1/product-monitor/listing-tasks', {
+      params: { query: { page, page_size: 100, is_enabled: activeOnly || undefined } },
+    });
+    if (error) throw await extractError(error);
+    assertOk(data);
+    if (page === 1) pages = num(unwrapData<{ total_pages?: number }>(data)?.total_pages, 1);
+    tasks.push(...extractArray(data, normalizeTask));
+  }
+  return tasks;
 }
 
 function normalizeOverview(raw: Record<string, unknown>): ListingOverview {
@@ -296,27 +307,18 @@ export async function getListingOverview(): Promise<ListingOverview> {
   return { total_tasks: 0, active_tasks: 0, total_items: 0 };
 }
 
-/** 由采集商品的私信/下单状态派生展示用状态文案 */
-function deriveItemStatus(raw: Record<string, unknown>): string {
-  const orderState = str(raw.order_state);
-  const dmState = str(raw.dm_state);
-  if (orderState === 'ordered') return '已下单';
-  if (orderState === 'failed') return '下单失败';
-  if (orderState === 'duplicate') return '重复下单';
-  if (dmState === 'success') return '已私信';
-  if (dmState === 'failed') return '私信失败';
-  if (dmState === 'pending' || dmState === 'waiting') return '私信中';
-  const status = str(raw.status);
-  return status || '监控中';
-}
-
 function normalizeMonitoredItem(raw: Record<string, unknown>): MonitoredItem {
   return {
-    item_id: str(raw.item_id ?? raw.id),
+    recordId: str(raw.id),
+    item_id: str(raw.item_id),
+    pic_url: str(raw.pic_url).replace(/^\/\//, 'https://'),
+    seller_nick: str(raw.seller_nick),
+    area: str(raw.area),
+    tags: str(raw.tags),
+    publish_time: str(raw.publish_time),
+    monitor_task_keyword: str(raw.monitor_task_keyword),
     title: str(raw.title ?? raw.item_title),
     price: str(raw.price ?? raw.item_price, '0'),
-    status: deriveItemStatus(raw),
-    cookie_id: str(raw.cookie_id ?? raw.account_id) || undefined,
   };
 }
 
@@ -324,28 +326,44 @@ function normalizeMonitoredItem(raw: Record<string, unknown>): MonitoredItem {
  * 获取监控商品项列表
  *
  * GET /api/v1/product-monitor/listing-tasks/items（分页），响应包在 ApiResponse 中。
- * 取首页若干条用于展示最新采集的商品；传入 monitorTaskId 时按任务过滤
+ * 默认取首页；传入 monitorTaskId 时按任务过滤
  * （后端 query 参数 monitor_task_id）。
  */
-export async function getMonitoredItems(
-  monitorTaskId?: number,
-): Promise<MonitoredItem[]> {
+export async function getMonitoredItems(monitorTaskId?: number, page = 1) {
   const client = await getApiClient();
-  const { data } = (await (client.GET as any)(
-    '/api/v1/product-monitor/listing-tasks/items',
-    {
-      params: {
-        query: {
-          page: 1,
-          page_size: 50,
-          ...(monitorTaskId != null
-            ? { monitor_task_id: monitorTaskId }
-            : {}),
-        },
-      },
-    },
-  )) as { data?: unknown; error?: unknown };
-  return extractArray<MonitoredItem>(data, normalizeMonitoredItem);
+  const { data, error } = await client.GET('/api/v1/product-monitor/listing-tasks/items', {
+    params: { query: { page, page_size: 50, ai_first: true, monitor_task_id: monitorTaskId } },
+  });
+  if (error) throw await extractError(error);
+  assertOk(data);
+  const result = unwrapData<{ total_pages?: number }>(data);
+  return {
+    items: extractArray(data, normalizeMonitoredItem),
+    hasMore: page < num(result?.total_pages),
+  };
+}
+
+/** 详情接口按采集记录主键查询，不能使用闲鱼商品 ID。 */
+export async function getMonitorDescription(recordId: string): Promise<string> {
+  const client = await getApiClient();
+  const { data, error } = await client.GET('/api/v1/product-monitor/listing-tasks/items/{item_pk}', {
+    params: { path: { item_pk: Number(recordId) } },
+  });
+  if (error) throw await extractError(error);
+  assertOk(data);
+  type Fields = Record<string, unknown>;
+  const item = unwrapData<{ item?: {
+    detail_json?: { itemDO?: Fields };
+    raw_json?: { exContent?: Fields };
+  } }>(data)?.item;
+  const search = item?.raw_json?.exContent;
+  for (const source of [item?.detail_json?.itemDO, search, search?.detailParams as Fields | undefined]) {
+    for (const key of ['desc', 'description', 'descText', 'itemDesc']) {
+      const value = source?.[key];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  }
+  return '';
 }
 
 // ---------------------------------------------------------------------------

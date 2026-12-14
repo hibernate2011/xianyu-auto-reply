@@ -19,6 +19,7 @@ dependencies = [
     "passlib[bcrypt]>=1.7.4",
     "bcrypt>=4.0.0",
     "loguru>=0.7.2",
+    "google-re2>=1.1",
     "httpx>=0.25.0",
     "redis==6.2.0",
     "pycryptodome>=3.19.0",

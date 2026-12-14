@@ -61,6 +61,7 @@ def _item_to_dict(item: ListingMonitorItem, task_keyword: str | None, *, has_det
         "item_id": item.item_id,
         "title": item.title,
         "price": item.price,
+        "ai_score": item.ai_score,
         "area": item.area,
         "pic_url": item.pic_url,
         "seller_id": item.seller_id,
@@ -96,10 +97,13 @@ def _item_to_dict(item: ListingMonitorItem, task_keyword: str | None, *, has_det
     }
 
 
-def _item_page_statement(conditions: list, offset: int, limit: int):
+def _item_page_statement(conditions: list, offset: int, limit: int, *, ai_first: bool = False):
     """用相同筛选先分页取主键，再读取本页字段和任务关键字。"""
     item = ListingMonitorItem
     order_by = (item.publish_time.desc(), item.id.desc())
+    if ai_first:
+        # MySQL 降序时 NULL 排在末尾，未推荐商品仍按发布时间和主键倒序。
+        order_by = (item.ai_score.desc(), *order_by)
     page_ids = (
         select(item.id)
         .where(*conditions)
@@ -143,6 +147,7 @@ class ListingMonitorItemQueryService:
         order_state: str | None = None,
         created_start: str | None = None,
         created_end: str | None = None,
+        ai_first: bool = False,
     ) -> dict[str, Any]:
         """分页查询采集商品信息。"""
         page = max(page, 1)
@@ -260,7 +265,7 @@ class ListingMonitorItemQueryService:
             rows = []
             offset = (page - 1) * page_size
             if offset < total:
-                stmt = _item_page_statement(conditions, offset, page_size)
+                stmt = _item_page_statement(conditions, offset, page_size, ai_first=ai_first)
                 rows = (await self.session.execute(stmt)).all()
         except Exception:
             logger.exception("采集商品查询失败: owner_id={}, page={}, page_size={}", owner_id, page, page_size)

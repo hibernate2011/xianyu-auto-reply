@@ -14,12 +14,12 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useColorScheme } from 'react-native';
 import { Card, Button, Input, Loading, EmptyState } from '@/components/ui';
+import { CollectedItems } from '@/components/CollectedItems';
 import { Eye } from 'lucide-react-native';
 import { colors, spacing, typography, radius } from '@/lib/theme';
 import {
   getListingTasks,
   getListingOverview,
-  getMonitoredItems,
   getListingCategories,
   createListingTask,
   updateListingTaskStatus,
@@ -28,7 +28,6 @@ import {
   type ListingTask,
   type ListingOverview,
   type ListingCategory,
-  type MonitoredItem,
 } from '@/api/wrappers/products';
 
 /** 监控类型 → 展示文案 */
@@ -45,7 +44,7 @@ function priceRangeText(task: ListingTask): string | null {
   return hasMin ? `≥ ¥${task.price_min}` : `≤ ¥${task.price_max}`;
 }
 
-export default function ListingMonitorScreen() {
+export default function ListingMonitorScreen({ activeOnly = false }: { activeOnly?: boolean }) {
   const scheme = useColorScheme();
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];
 
@@ -55,8 +54,7 @@ export default function ListingMonitorScreen() {
   const [refreshing, setRefreshing] = useState(false);
 
   const [expandedId, setExpandedId] = useState<number | null>(null);
-  const [itemsMap, setItemsMap] = useState<Record<number, MonitoredItem[]>>({});
-  const [itemsLoading, setItemsLoading] = useState<Record<number, boolean>>({});
+  const [itemsRevision, setItemsRevision] = useState(0);
   const [toggling, setToggling] = useState<Record<number, boolean>>({});
   const [running, setRunning] = useState<Record<number, boolean>>({});
 
@@ -92,14 +90,14 @@ export default function ListingMonitorScreen() {
   const loadTasks = useCallback(async () => {
     setRefreshing(true);
     try {
-      setTasks(await getListingTasks());
+      setTasks(await getListingTasks(activeOnly));
     } catch (e) {
       Alert.alert('加载失败', (e as Error).message);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [activeOnly]);
 
   useEffect(() => {
     loadTasks();
@@ -115,27 +113,9 @@ export default function ListingMonitorScreen() {
     [categories],
   );
 
-  const toggleExpand = useCallback(
-    async (task: ListingTask) => {
-      if (expandedId === task.id) {
-        setExpandedId(null);
-        return;
-      }
-      setExpandedId(task.id);
-      // 首次展开时拉取该任务的采集商品，已缓存则直接复用
-      if (itemsMap[task.id]) return;
-      setItemsLoading((prev) => ({ ...prev, [task.id]: true }));
-      try {
-        const items = await getMonitoredItems(task.id);
-        setItemsMap((prev) => ({ ...prev, [task.id]: items }));
-      } catch (e) {
-        Alert.alert('加载商品失败', (e as Error).message);
-      } finally {
-        setItemsLoading((prev) => ({ ...prev, [task.id]: false }));
-      }
-    },
-    [expandedId, itemsMap],
-  );
+  function toggleExpand(task: ListingTask) {
+    setExpandedId((id) => id === task.id ? null : task.id);
+  }
 
   /** 启用/停用：先乐观更新本地状态，失败时回滚 */
   const handleToggle = useCallback(
@@ -171,12 +151,7 @@ export default function ListingMonitorScreen() {
       setRunning((prev) => ({ ...prev, [task.id]: true }));
       try {
         await runListingTask(task.id);
-        // 采集结果已变化，清掉展开缓存以便重新拉取
-        setItemsMap((prev) => {
-          const next = { ...prev };
-          delete next[task.id];
-          return next;
-        });
+        if (expandedId === task.id) setItemsRevision((n) => n + 1);
         await loadOverview();
         Alert.alert('执行成功', '采集任务已触发，稍后下拉刷新查看结果');
       } catch (e) {
@@ -185,7 +160,7 @@ export default function ListingMonitorScreen() {
         setRunning((prev) => ({ ...prev, [task.id]: false }));
       }
     },
-    [loadOverview],
+    [expandedId, loadOverview],
   );
 
   const confirmDelete = useCallback((task: ListingTask) => {
@@ -310,17 +285,21 @@ export default function ListingMonitorScreen() {
       </View>
 
       <FlatList
-        data={tasks}
+        data={activeOnly ? tasks.filter((t) => t.is_enabled) : tasks}
         keyExtractor={(item) => String(item.id)}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={loadTasks} />
+          <RefreshControl refreshing={refreshing} onRefresh={() => {
+            loadTasks();
+            loadOverview();
+            setItemsRevision((n) => n + 1);
+          }} />
         }
         contentContainerStyle={styles.list}
         ListHeaderComponent={statsHeader}
         ListEmptyComponent={
           <EmptyState
             icon={Eye}
-            title="暂无监控任务"
+            title={activeOnly ? '暂无活跃任务' : '暂无监控任务'}
             message="新建任务后即可监控商品降价与上新"
             actionLabel="新建监控任务"
             onAction={openCreate}
@@ -329,7 +308,6 @@ export default function ListingMonitorScreen() {
         renderItem={({ item }) => {
           const expanded = expandedId === item.id;
           const enabled = item.is_enabled ?? item.status === 'active';
-          const items = itemsMap[item.id];
           const busyToggling = !!toggling[item.id];
           const busyRunning = !!running[item.id];
           const range = priceRangeText(item);
@@ -378,34 +356,19 @@ export default function ListingMonitorScreen() {
                   disabled={!enabled || busyRunning}
                   style={styles.runBtn}
                 />
-                <Text style={[styles.expandHint, { color: c.textMuted }]}>
-                  {expanded ? '收起商品列表 ▲' : '点击查看采集商品 ▼'}
-                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded }}
+                  onPress={() => toggleExpand(item)}
+                  style={styles.expandButton}
+                >
+                  <Text style={[typography.caption, { color: c.primary }]}>
+                    {expanded ? '收起商品列表 ▲' : '点击查看采集商品 ▼'}
+                  </Text>
+                </Pressable>
               </View>
 
-              {expanded && (
-                <View
-                  style={[styles.itemsWrap, { borderTopColor: c.border, borderTopWidth: 1 }]}
-                >
-                  {itemsLoading[item.id] ? (
-                    <Text style={[styles.hint, { color: c.textMuted }]}>加载商品中...</Text>
-                  ) : items && items.length > 0 ? (
-                    items.map((it) => (
-                      <View
-                        key={it.item_id}
-                        style={[styles.itemRow, { borderBottomColor: c.border }]}
-                      >
-                        <Text style={[styles.itemTitle, { color: c.text }]} numberOfLines={1}>
-                          {it.title}
-                        </Text>
-                        <Text style={[styles.itemPrice, { color: c.primary }]}>¥{it.price}</Text>
-                      </View>
-                    ))
-                  ) : (
-                    <Text style={[styles.hint, { color: c.textMuted }]}>暂无采集商品</Text>
-                  )}
-                </View>
-              )}
+              {expanded && <CollectedItems key={itemsRevision} taskId={item.id} />}
             </Card>
           );
         }}
@@ -584,18 +547,7 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   runBtn: { minHeight: 40, paddingHorizontal: spacing.xl },
-  expandHint: { ...typography.small },
-  itemsWrap: { paddingTop: spacing.sm, marginTop: spacing.xs, gap: 0 },
-  itemRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: spacing.sm,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  itemTitle: { ...typography.caption, flex: 1, marginRight: spacing.sm },
-  itemPrice: { ...typography.caption, fontWeight: '600' },
-  hint: { ...typography.small, paddingVertical: spacing.sm },
+  expandButton: { flex: 1, minHeight: 44, justifyContent: 'center' },
   empty: { alignItems: 'center', paddingVertical: 28 },
   emptyText: { ...typography.body },
   // 新建 Modal

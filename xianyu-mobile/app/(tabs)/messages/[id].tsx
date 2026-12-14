@@ -38,6 +38,7 @@ import { chatTimeLabel } from '@/lib/chatTime';
 import { getInboxConversation, markConversationRead, markInboxRead } from '@/api/wrappers/inbox';
 import { getCustomerOrders, type CustomerOrder } from '@/api/wrappers/orders';
 import { useInboxStore } from '@/stores/inbox';
+import { bestName } from '@/lib/inbox';
 import { useAuthStore } from '@/stores/auth';
 import { useConfigStore } from '@/stores/config';
 import {
@@ -67,12 +68,6 @@ type ChatParams = { id: string; account_id: string; name?: string; buyer_id?: st
 function peerId(id?: string) {
   const value = id?.trim().replace(/@goofish$/, '');
   return value && !/^(0|unknown|null|undefined|2222880673631)$/i.test(value) ? value : undefined;
-}
-
-function bestName(...names: (string | undefined)[]) {
-  const valid = names.map((n) => n?.trim()).filter((n): n is string =>
-    !!n && !/^(?:[0-9]+(?:@goofish)?|unknown|系统|系统消息|交易消息|未知用户|买家|闲鱼用户|卡片消息|\[.*\])$/i.test(n));
-  return valid.find((n) => !n.includes('*')) || valid[0];
 }
 
 function mergeMessages(left: ChatMessage[], right: ChatMessage[]) {

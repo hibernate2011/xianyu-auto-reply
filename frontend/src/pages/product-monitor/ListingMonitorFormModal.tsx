@@ -39,6 +39,7 @@ interface ListingMonitorFormState {
   monitorType: MonitorType
   categoryId: string
   keyword: string
+  purchaseRequirement: string
   priceMin: string
   priceMax: string
   publishDays: string
@@ -62,10 +63,22 @@ interface ListingMonitorFormState {
   directOrder: boolean
 }
 
+const parseKeywords = (value: string, allowRegex = false) => {
+  // 从 re: 到行尾视为一条正则，保留量词（如 {2,4}）和字符组中的逗号。
+  const entries = value.split('\n').flatMap((line) => {
+    const start = allowRegex ? line.search(/(?:^|[，,])\s*re:/) : -1
+    if (start < 0) return line.split(/[，,]/)
+    const pattern = line.slice(line.indexOf('re:', start))
+    return [...line.slice(0, start).split(/[，,]/), pattern]
+  })
+  return [...new Set(entries.map((item) => item.trim()).filter(Boolean))]
+}
+
 const buildInitialState = (initial?: ListingMonitorTask | null): ListingMonitorFormState => ({
   monitorType: initial?.monitor_type ?? 'listing',
   categoryId: initial?.category_id != null ? String(initial.category_id) : '',
   keyword: initial?.keyword ?? '',
+  purchaseRequirement: initial?.purchase_requirement ?? '',
   priceMin: initial?.price_min != null ? String(initial.price_min) : '',
   priceMax: initial?.price_max != null ? String(initial.price_max) : '',
   publishDays: initial?.publish_days != null ? String(initial.publish_days) : '',
@@ -74,7 +87,7 @@ const buildInitialState = (initial?: ListingMonitorTask | null): ListingMonitorF
   regionProvince: initial?.region_province ?? '',
   regionCity: initial?.region_city ?? '',
   regionDistrict: initial?.region_district ?? '',
-  includeKeywordsText: (initial?.include_keywords ?? []).join('，'),
+  includeKeywordsText: (initial?.include_keywords ?? []).join('\n'),
   excludeKeywordsText: (initial?.exclude_keywords ?? []).join('，'),
   minSellerCreditLevel: initial?.min_seller_credit_level != null ? String(initial.min_seller_credit_level) : '',
   notificationChannelIds: (initial?.notification_channel_ids ?? []).map(String),
@@ -259,13 +272,11 @@ export function ListingMonitorFormModal({ initial, onClose, onSaved }: ListingMo
 
     setSaving(true)
     try {
-      const parseKeywords = (value: string) => [...new Set(
-        value.split(/[，,\n]/).map((item) => item.trim()).filter(Boolean)
-      )]
       const payload = {
         monitor_type: form.monitorType,
         category_id: Number(form.categoryId),
         keyword,
+        purchase_requirement: form.purchaseRequirement.trim() || null,
         price_min: priceMin,
         price_max: priceMax,
         publish_days: form.monitorType === 'listing'
@@ -276,7 +287,7 @@ export function ListingMonitorFormModal({ initial, onClose, onSaved }: ListingMo
         region_province: form.regionProvince.trim() || null,
         region_city: form.regionCity.trim() || null,
         region_district: form.regionDistrict.trim() || null,
-        include_keywords: parseKeywords(form.includeKeywordsText),
+        include_keywords: parseKeywords(form.includeKeywordsText, true),
         exclude_keywords: parseKeywords(form.excludeKeywordsText),
         min_seller_credit_level: form.minSellerCreditLevel ? Number(form.minSellerCreditLevel) : null,
         notification_channel_ids: form.notificationChannelIds.map(Number),
@@ -395,6 +406,22 @@ export function ListingMonitorFormModal({ initial, onClose, onSaved }: ListingMo
               </div>
             </div>
 
+            <div className="input-group">
+              <label className="input-label" htmlFor="purchase-requirement">购买需求（AI 推荐选填）</label>
+              <textarea
+                id="purchase-requirement"
+                className="input-ios"
+                rows={3}
+                maxLength={2000}
+                placeholder="例如：想买国行 iPhone 15，256GB 及以上，原装屏，无拆修，外壳轻微划痕可接受。"
+                value={form.purchaseRequirement}
+                onChange={(e) => setForm((prev) => ({ ...prev, purchaseRequirement: e.target.value }))}
+              />
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                AI 按购买需求和上方价格区间判断，请写明商品和具体要求。留空时沿用搜索关键词、包含词和排除词。关键词筛选始终生效。
+              </p>
+            </div>
+
             {form.monitorType === 'listing' && (
               <div className="input-group">
                 <label className="input-label">
@@ -454,11 +481,15 @@ export function ListingMonitorFormModal({ initial, onClose, onSaved }: ListingMo
 
                 <div className="input-group">
                   <label className="input-label">必须包含关键词</label>
-                  <textarea className="input-ios" rows={2} placeholder="如：国行，全新（逗号或换行分隔）" value={form.includeKeywordsText} onChange={(e) => setForm((prev) => ({ ...prev, includeKeywordsText: e.target.value }))} />
+                  <textarea className="input-ios" rows={3} placeholder={'国行\nre:全新|未拆封'} value={form.includeKeywordsText} onChange={(e) => setForm((prev) => ({ ...prev, includeKeywordsText: e.target.value }))} />
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    每项都要在标题或商品详情中出现。普通词用逗号或换行分隔，RE2 正则单独一行，如 <code>re:全新|未拆封</code> 表示二选一。
+                  </p>
                 </div>
                 <div className="input-group">
                   <label className="input-label">排除关键词</label>
                   <textarea className="input-ios" rows={2} placeholder="如：维修，换屏，仅展示（逗号或换行分隔）" value={form.excludeKeywordsText} onChange={(e) => setForm((prev) => ({ ...prev, excludeKeywordsText: e.target.value }))} />
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">仅检查标题，命中任一普通词即排除。</p>
                 </div>
 
                 <div className="input-group">

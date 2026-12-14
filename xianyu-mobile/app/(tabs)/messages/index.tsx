@@ -12,7 +12,7 @@ import { useInboxStore } from '@/stores/inbox';
 import { useConfigStore } from '@/stores/config';
 import { useAuthStore } from '@/stores/auth';
 import { colors, radius, spacing, typography, type ThemeColors } from '@/lib/theme';
-import { openInboxChat, unreadLabel } from '@/lib/inbox';
+import { bestName, openInboxChat, unreadLabel } from '@/lib/inbox';
 import { PushNotice } from '@/components/PushNotice';
 
 const PAGE_SIZE = 40;
@@ -244,7 +244,7 @@ export default function MessagesScreen() {
 }
 
 function ConversationRow({ row, c }: { row: InboxConversation; c: ThemeColors }) {
-  const name = row.otherUserName || row.otherUserId || '买家';
+  const name = bestName(row.otherUserName) || row.otherUserId || '买家';
   const unread = row.unreadCount > 0;
   return (
     <View style={styles.row}>

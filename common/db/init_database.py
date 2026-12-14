@@ -1771,8 +1771,9 @@ class DatabaseInitializer:
                 region_province VARCHAR(50) DEFAULT NULL COMMENT '地区筛选：省份',
                 region_city VARCHAR(50) DEFAULT NULL COMMENT '地区筛选：城市',
                 region_district VARCHAR(50) DEFAULT NULL COMMENT '地区筛选：区县',
-                include_keywords JSON DEFAULT NULL COMMENT '商品标题/标签必须包含的关键词',
+                include_keywords JSON DEFAULT NULL COMMENT '标题或商品描述必须包含的关键词（re: 为正则）',
                 exclude_keywords JSON DEFAULT NULL COMMENT '商品标题/标签需排除的关键词',
+                purchase_requirement TEXT DEFAULT NULL COMMENT 'AI 商品购买推荐的购买需求',
                 min_seller_credit_level INT DEFAULT NULL COMMENT '最低卖家信用等级（1~5）',
                 notification_channel_ids JSON DEFAULT NULL COMMENT '匹配新商品时推送的通知渠道ID列表',
                 interval_minutes INT NOT NULL DEFAULT 5 COMMENT '任务执行间隔（分钟）',
@@ -1807,6 +1808,7 @@ class DatabaseInitializer:
                 item_id VARCHAR(64) NOT NULL COMMENT '闲鱼商品ID',
                 title VARCHAR(500) DEFAULT NULL COMMENT '商品标题',
                 price VARCHAR(32) DEFAULT NULL COMMENT '商品价格（展示文本）',
+                ai_score FLOAT DEFAULT NULL COMMENT 'AI 推荐置信度，未推荐或未判断为空',
                 area VARCHAR(120) DEFAULT NULL COMMENT '商品所在地区',
                 pic_url VARCHAR(1000) DEFAULT NULL COMMENT '商品主图URL',
                 seller_id VARCHAR(120) DEFAULT NULL COMMENT '卖家ID（搜索返回，可能为加密串）',
@@ -1849,6 +1851,7 @@ class DatabaseInitializer:
                 INDEX idx_lmi_dm_send (order_status, is_dm_sent, ordered_at),
                 INDEX idx_lmi_order_pending (is_ordered, order_attempts),
                 INDEX idx_lmi_item_ordered (item_id, is_ordered),
+                INDEX idx_lmi_owner_ai (owner_id, ai_score, publish_time, id),
                 INDEX idx_lmi_owner_publish (owner_id, publish_time),
                 INDEX idx_lmi_publish_created (publish_time, id, created_at),
                 INDEX idx_lmi_owner_created_publish_id (owner_id, created_at, publish_time, id),
@@ -2149,9 +2152,10 @@ class DatabaseInitializer:
             ("region_province", "VARCHAR(50) DEFAULT NULL COMMENT '地区筛选：省份'", "free_shipping_only"),
             ("region_city", "VARCHAR(50) DEFAULT NULL COMMENT '地区筛选：城市'", "region_province"),
             ("region_district", "VARCHAR(50) DEFAULT NULL COMMENT '地区筛选：区县'", "region_city"),
-            ("include_keywords", "JSON DEFAULT NULL COMMENT '商品标题/标签必须包含的关键词'", "region_district"),
+            ("include_keywords", "JSON DEFAULT NULL COMMENT '标题或商品描述必须包含的关键词（re: 为正则）'", "region_district"),
             ("exclude_keywords", "JSON DEFAULT NULL COMMENT '商品标题/标签需排除的关键词'", "include_keywords"),
-            ("min_seller_credit_level", "INT DEFAULT NULL COMMENT '最低卖家信用等级（1~5）'", "exclude_keywords"),
+            ("purchase_requirement", "TEXT DEFAULT NULL COMMENT 'AI 商品购买推荐的购买需求'", "exclude_keywords"),
+            ("min_seller_credit_level", "INT DEFAULT NULL COMMENT '最低卖家信用等级（1~5）'", "purchase_requirement"),
             ("notification_channel_ids", "JSON DEFAULT NULL COMMENT '匹配新商品时推送的通知渠道ID列表'", "min_seller_credit_level"),
             ("proxy_url", "VARCHAR(255) DEFAULT NULL COMMENT '代理API地址（GET返回IP:PORT列表，取一个作HTTP代理；空=不使用代理）'", "collect_pages"),
             ("direct_order", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '采集后是否直接下单（开启则新采集商品立即用下单账号下单后再入库）'", "order_batch_size"),
@@ -2161,6 +2165,7 @@ class DatabaseInitializer:
             ("trigger_type", "VARCHAR(10) NOT NULL DEFAULT 'auto' COMMENT '触发方式：auto-定时自动，manual-手动'", "keyword"),
         ],
         "xy_listing_monitor_items": [
+            ("ai_score", "FLOAT DEFAULT NULL COMMENT 'AI 推荐置信度，未推荐或未判断为空'", "price"),
             ("is_dm_sent", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已私信'", "raw_json"),
             ("is_ordered", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已下单'", "is_dm_sent"),
             ("seller_user_id", "VARCHAR(64) DEFAULT NULL COMMENT '卖家真实用户ID（商品详情接口补全）'", "seller_id"),
@@ -3777,6 +3782,7 @@ class DatabaseInitializer:
                 # 下单去重 has_owner_ordered_item：item_id + is_ordered（item_id 原仅为联合唯一键非最左列）
                 ("idx_lmi_item_ordered", "(item_id, is_ordered)"),
                 # 前端列表分页：owner_id 过滤 + 按 publish_time 排序
+                ("idx_lmi_owner_ai", "(owner_id, ai_score, publish_time, id)"),
                 ("idx_lmi_owner_publish", "(owner_id, publish_time)"),
                 # 「采集商品自动下单」按用户配额取数：owner_id + is_ordered=0 + created_at>=窗口 + order_attempts<上限
                 (

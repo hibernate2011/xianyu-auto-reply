@@ -15835,6 +15835,8 @@ export interface operations {
                 page?: number;
                 /** @description 每页条数 */
                 page_size?: number;
+                /** @description 优先按 AI 推荐置信度降序 */
+                ai_first?: boolean;
                 /** @description 按监控任务筛选 */
                 monitor_task_id?: number | null;
                 /** @description 按商品标题筛选 */

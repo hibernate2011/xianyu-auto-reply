@@ -41,6 +41,7 @@ export interface ListingMonitorTask {
   region_district?: string | null
   include_keywords: string[]
   exclude_keywords: string[]
+  purchase_requirement?: string | null
   min_seller_credit_level?: number | null
   notification_channel_ids: number[]
   interval_minutes: number
@@ -107,6 +108,7 @@ export interface ListingMonitorTaskSaveParams {
   region_district?: string | null
   include_keywords?: string[]
   exclude_keywords?: string[]
+  purchase_requirement?: string | null
   min_seller_credit_level?: number | null
   notification_channel_ids?: number[]
   interval_minutes: number

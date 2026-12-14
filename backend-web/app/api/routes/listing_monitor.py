@@ -37,6 +37,7 @@ class ListingMonitorCreateRequest(BaseModel):
     monitor_type: str = Field(..., description="监控类型：listing-上新监控，price_drop-降价监控")
     category_id: int = Field(..., description="所属分类ID（必填）")
     keyword: str = Field(..., min_length=1, max_length=200, description="商品监控关键字")
+    purchase_requirement: Optional[str] = Field(None, max_length=2000, description="购买需求，留空时 AI 沿用关键词条件")
     price_min: Optional[float] = Field(None, ge=0, description="商品价格区间最低值")
     price_max: Optional[float] = Field(None, ge=0, description="商品价格区间最高值")
     publish_days: Optional[int] = Field(None, ge=1, le=365, description="上新天数筛选（publishDays，单位天，留空=不限）")
@@ -45,7 +46,7 @@ class ListingMonitorCreateRequest(BaseModel):
     region_province: Optional[str] = Field(None, max_length=50, description="地区筛选：省份")
     region_city: Optional[str] = Field(None, max_length=50, description="地区筛选：城市")
     region_district: Optional[str] = Field(None, max_length=50, description="地区筛选：区县")
-    include_keywords: List[str] = Field(default_factory=list, description="必须包含的关键词（全部匹配）")
+    include_keywords: List[str] = Field(default_factory=list, description="每项须命中标题或商品描述，re: 开头表示 RE2 正则")
     exclude_keywords: List[str] = Field(default_factory=list, description="需排除的关键词（任一匹配即排除）")
     min_seller_credit_level: Optional[int] = Field(None, ge=1, le=5, description="最低卖家信用等级")
     notification_channel_ids: List[int] = Field(default_factory=list, description="匹配新商品时推送的通知渠道ID")
@@ -68,6 +69,7 @@ class ListingMonitorUpdateRequest(BaseModel):
     monitor_type: Optional[str] = Field(None, description="监控类型：listing-上新监控，price_drop-降价监控")
     category_id: Optional[int] = Field(None, description="所属分类ID")
     keyword: Optional[str] = Field(None, min_length=1, max_length=200)
+    purchase_requirement: Optional[str] = Field(None, max_length=2000, description="购买需求，留空时 AI 沿用关键词条件")
     price_min: Optional[float] = Field(None, ge=0)
     price_max: Optional[float] = Field(None, ge=0)
     publish_days: Optional[int] = Field(None, ge=1, le=365, description="上新天数筛选（publishDays，单位天，留空=不限）")
@@ -464,6 +466,7 @@ async def copy_listing_monitor_log_cookies(
 async def list_listing_monitor_items(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, description="每页条数"),
+    ai_first: bool = Query(False, description="优先按 AI 推荐置信度降序"),
     monitor_task_id: Optional[int] = Query(None, description="按监控任务筛选"),
     keyword: Optional[str] = Query(None, description="按商品标题筛选"),
     area: Optional[str] = Query(None, description="按地区筛选"),
@@ -487,6 +490,7 @@ async def list_listing_monitor_items(
         owner_id=owner_id,
         page=page,
         page_size=page_size,
+        ai_first=ai_first,
         monitor_task_id=monitor_task_id,
         keyword=keyword,
         area=area,

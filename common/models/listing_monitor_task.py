@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, JSON, Numeric, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, JSON, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from common.db.base_class import Base, TimestampMixin
@@ -39,8 +39,9 @@ class ListingMonitorTask(TimestampMixin, Base):
     region_province: Mapped[str | None] = mapped_column(String(50), comment="地区筛选：省份")
     region_city: Mapped[str | None] = mapped_column(String(50), comment="地区筛选：城市")
     region_district: Mapped[str | None] = mapped_column(String(50), comment="地区筛选：区县")
-    include_keywords: Mapped[list | None] = mapped_column(JSON, comment="商品标题/标签必须包含的关键词（JSON数组，全部匹配）")
+    include_keywords: Mapped[list | None] = mapped_column(JSON, comment="标题或商品描述必须包含的关键词（全部匹配，re: 为正则）")
     exclude_keywords: Mapped[list | None] = mapped_column(JSON, comment="商品标题/标签需排除的关键词（JSON数组，任一匹配即排除）")
+    purchase_requirement: Mapped[str | None] = mapped_column(Text, comment="AI 商品购买推荐的购买需求")
     min_seller_credit_level: Mapped[int | None] = mapped_column(Integer, comment="最低卖家信用等级（1~5，NULL=不限）")
     notification_channel_ids: Mapped[list | None] = mapped_column(JSON, comment="匹配新商品时推送的通知渠道ID列表")
     interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default="5", comment="任务执行间隔（分钟）")

@@ -1,9 +1,9 @@
 /** 用户管理：用户查询与编辑，宽表使用公共容器在内部横向滚动。 */
 import { useEffect, useState } from 'react'
 import { Users as UsersIcon, RefreshCw, Plus, Loader2, Pencil, Power, PowerOff, Wallet, Search, X } from 'lucide-react'
-import { getUsers, deleteUser, updateUser, type UserRoleOption } from '@/api/admin'
+import { getUsers, deleteUser, updateUser, type AdminUserListParams, type UserRoleOption, type UserStatusOption } from '@/api/admin'
 import { useUIStore } from '@/store/uiStore'
-import { useAuthStore } from '@/store/authStore'
+import { selectAdminUserId, useAuthStore } from '@/store/authStore'
 import { Loading } from '@/components/common/Loading'
 import { Pager } from '@/components/common/Pager'
 import { ConfirmModal } from '@/components/common/ConfirmModal'
@@ -14,14 +14,7 @@ import { UserSettlementsModal } from './UserSettlementsModal'
 import { FundFlowModal } from '../personalSettings/FundFlowModal'
 import { getApiErrorMessage } from '@/utils/request'
 import { formatBeijingDateTime } from '@/utils/date'
-import type { User, UserRole } from '@/types'
-
-const statusLabelMap: Record<string, string> = {
-  ACTIVE: '正常',
-  INACTIVE: '停用',
-  SUSPENDED: '封禁',
-  DELETED: '已删除',
-}
+import type { User, UserRole, UserStatus } from '@/types'
 
 const statusClassMap: Record<string, string> = {
   ACTIVE: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300',
@@ -29,6 +22,9 @@ const statusClassMap: Record<string, string> = {
   SUSPENDED: 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300',
   DELETED: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300',
 }
+
+type UserFilters = Required<Omit<AdminUserListParams, 'page' | 'pageSize'>>
+const EMPTY_USER_FILTERS: UserFilters = { username: '', email: '', role: '', status: '', balanceNotZero: false }
 
 // 格式化到期日展示（后端为北京时间 naive 字符串，无需做时区转换）
 const formatExpireAt = (value?: string | null): string => {
@@ -45,8 +41,11 @@ const isExpired = (value?: string | null): boolean => {
 
 export function Users() {
   const { addToast } = useUIStore()
-  const { isAuthenticated, token, _hasHydrated, user: currentUser, updateUser: updateAuthUser } = useAuthStore()
+  const { token, user: currentUser, updateUser: updateAuthUser } = useAuthStore()
+  const adminUserId = useAuthStore(selectAdminUserId)
   const [loading, setLoading] = useState(true)
+  const [listError, setListError] = useState('')
+  const [listRevision, setListRevision] = useState(0)
   const [users, setUsers] = useState<User[]>([])
 
   const [currentPage, setCurrentPage] = useState(1)
@@ -56,10 +55,13 @@ export function Users() {
 
   // 编辑条件与已生效条件分离，下拉选择不会发起查询，翻页保留已生效条件。
   const [searchUsername, setSearchUsername] = useState('')
+  const [searchEmail, setSearchEmail] = useState('')
   const [searchRole, setSearchRole] = useState<UserRole | ''>('')
+  const [searchStatus, setSearchStatus] = useState<UserStatus | ''>('')
   const [searchBalanceNotZero, setSearchBalanceNotZero] = useState(false)
-  const [appliedFilters, setAppliedFilters] = useState<{ username: string; role: UserRole | ''; balanceNotZero: boolean }>({ username: '', role: '', balanceNotZero: false })
+  const [appliedFilters, setAppliedFilters] = useState(EMPTY_USER_FILTERS)
   const [roleOptions, setRoleOptions] = useState<UserRoleOption[]>([])
+  const [statusOptions, setStatusOptions] = useState<UserStatusOption[]>([])
 
   const [statusConfirm, setStatusConfirm] = useState<{ open: boolean; user: User | null; action: 'enable' | 'disable' }>({ open: false, user: null, action: 'disable' })
   const [statusSubmitting, setStatusSubmitting] = useState(false)
@@ -69,46 +71,71 @@ export function Users() {
   const [settlementUser, setSettlementUser] = useState<User | null>(null)
   const [fundFlowUser, setFundFlowUser] = useState<User | null>(null)
 
-  const loadUsers = async () => {
-    if (!_hasHydrated || !isAuthenticated || !token) return
-    try {
-      setLoading(true)
-      setTotalBalance(null)
-      const result = await getUsers({ page: currentPage, pageSize, ...appliedFilters })
-      if (!result.success) {
-        setUsers([])
-        setTotal(0)
-        addToast({ type: 'error', message: result.message || '加载用户列表失败' })
-        return
-      }
-      setUsers(result.data || [])
-      setTotal(result.total || 0)
-      setTotalBalance(result.total_balance ?? null)
-      setRoleOptions(result.roles || [])
-    } catch (error) {
-      addToast({ type: 'error', message: getApiErrorMessage(error, '加载用户列表失败') })
-    } finally {
-      setLoading(false)
-    }
-  }
+  // 操作完成后只触发刷新，始终按最新已应用条件加载。
+  const refreshUsers = () => setListRevision((revision) => revision + 1)
 
   useEffect(() => {
-    if (!_hasHydrated || !isAuthenticated || !token) return
-    loadUsers()
-  }, [_hasHydrated, isAuthenticated, token, currentPage, pageSize, appliedFilters])
+    if (!token || adminUserId === null) {
+      setUsers([])
+      setTotal(0)
+      setTotalBalance(null)
+      return
+    }
+    const controller = new AbortController()
+    const { signal } = controller
+    setLoading(true)
+    setListError('')
+    setTotalBalance(null)
+    const reportFailure = (message: string) => {
+      if (signal.aborted) return
+      setUsers([])
+      setTotal(0)
+      setListError(message)
+      setLoading(false)
+      addToast({ type: 'error', message })
+    }
+    void getUsers({ page: currentPage, pageSize, ...appliedFilters }, signal).then((result) => {
+      if (signal.aborted) return
+      if (!result.success) {
+        reportFailure(result.message || '加载用户列表失败')
+        return
+      }
+      const lastPage = Math.max(1, Math.ceil(result.total / pageSize))
+      if (currentPage > lastPage) {
+        // 搜索结果缩减后，保留原筛选并查询最后一个有效页。
+        setUsers([])
+        setTotal(result.total)
+        setCurrentPage(lastPage)
+        return
+      }
+      setUsers(result.data)
+      setTotal(result.total)
+      setTotalBalance(result.total_balance ?? null)
+      setRoleOptions(result.roles || [])
+      setStatusOptions(result.statuses || [])
+      if (!result.statuses?.length) {
+        addToast({ type: 'warning', message: '用户状态选项未加载，请更新并重启后端服务' })
+      }
+      setLoading(false)
+    }, (error: unknown) => reportFailure(getApiErrorMessage(error, '加载用户列表失败')))
+    return () => controller.abort()
+  }, [token, adminUserId, currentPage, pageSize, appliedFilters, listRevision, addToast])
 
-  // 查询时一次性应用用户名、角色和余额条件，并回到第一页。
+  // 查询时一次性应用所有条件，并回到第一页。
   const handleSearch = () => {
-    setAppliedFilters({ username: searchUsername.trim(), role: searchRole, balanceNotZero: searchBalanceNotZero })
+    setAppliedFilters({ username: searchUsername.trim(), email: searchEmail.trim(),
+      role: searchRole, status: searchStatus, balanceNotZero: searchBalanceNotZero })
     setCurrentPage(1)
   }
 
   // 重置全部查询条件并重新加载第一页。
   const handleResetSearch = () => {
     setSearchUsername('')
+    setSearchEmail('')
     setSearchRole('')
+    setSearchStatus('')
     setSearchBalanceNotZero(false)
-    setAppliedFilters({ username: '', role: '', balanceNotZero: false })
+    setAppliedFilters(EMPTY_USER_FILTERS)
     setCurrentPage(1)
   }
 
@@ -122,17 +149,14 @@ export function Users() {
     setShowFormModal(true)
   }
 
-  const handleSaved = async (user: User, mode: 'create' | 'update') => {
+  const handleSaved = (user: User, mode: 'create' | 'update') => {
     setShowFormModal(false)
     setEditingUser(null)
     if (currentUser?.user_id === user.user_id) {
       updateAuthUser(user)
     }
-    if (mode === 'create' && currentPage !== 1) {
-      setCurrentPage(1)
-      return
-    }
-    await loadUsers()
+    if (mode === 'create') setCurrentPage(1)
+    refreshUsers()
   }
 
   const closeStatusConfirm = () => {
@@ -151,7 +175,7 @@ export function Users() {
       }
       addToast({ type: 'success', message: result.message || (action === 'enable' ? '用户已启用' : '用户已停用') })
       closeStatusConfirm()
-      await loadUsers()
+      refreshUsers()
     } catch (error) {
       addToast({ type: 'error', message: getApiErrorMessage(error, action === 'enable' ? '启用失败' : '停用失败') })
     } finally {
@@ -160,8 +184,9 @@ export function Users() {
   }
 
   const isEnableAction = statusConfirm.action === 'enable'
-  const hasAppliedFilters = Boolean(appliedFilters.username || appliedFilters.role || appliedFilters.balanceNotZero)
+  const hasAppliedFilters = Object.values(appliedFilters).some(Boolean)
   const roleLabelMap = Object.fromEntries(roleOptions.map((option) => [option.value, option.label]))
+  const statusLabelMap = Object.fromEntries(statusOptions.map((option) => [option.value, option.label]))
 
   return (
     <div className="min-w-0 space-y-4">
@@ -176,7 +201,7 @@ export function Users() {
             添加用户
           </button>
           <UserAnomalyCheckButton />
-          <button onClick={loadUsers} disabled={loading} className="btn-ios-secondary">
+          <button onClick={refreshUsers} disabled={loading} className="btn-ios-secondary">
             {loading ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
@@ -207,6 +232,20 @@ export function Users() {
                 className="input-ios"
               />
             </div>
+            <div className="input-group w-full sm:w-52">
+              <label htmlFor="user-search-email" className="input-label">邮箱</label>
+              <input
+                id="user-search-email"
+                type="text"
+                inputMode="email"
+                autoComplete="off"
+                maxLength={255}
+                value={searchEmail}
+                onChange={(event) => setSearchEmail(event.target.value)}
+                placeholder="输入邮箱或部分地址"
+                className="input-ios"
+              />
+            </div>
             <div className="input-group w-full sm:w-44">
               <label htmlFor="user-search-role" className="input-label">用户角色</label>
               <select
@@ -218,6 +257,20 @@ export function Users() {
                 <option value="">全部角色</option>
                 {roleOptions.map((option) => (
                   <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </div>
+            <div className="input-group w-full sm:w-44">
+              <label htmlFor="user-search-status" className="input-label">用户状态</label>
+              <select
+                id="user-search-status"
+                value={searchStatus}
+                onChange={(event) => setSearchStatus(event.target.value as UserStatus | '')}
+                className="input-ios"
+              >
+                <option value="">全部状态</option>
+                {statusOptions.map((option) => (
+                  <option key={option.value} value={option.value} disabled={!option.enabled}>{option.label}</option>
                 ))}
               </select>
             </div>
@@ -289,7 +342,7 @@ export function Users() {
                   <td colSpan={12} className="text-center py-8 text-slate-500 dark:text-slate-400">
                     <div className="flex flex-col items-center gap-2">
                       <UsersIcon className="w-12 h-12 text-slate-300 dark:text-slate-600" />
-                      <p>{hasAppliedFilters ? '未找到符合查询条件的用户' : '暂无用户数据'}</p>
+                      <p>{listError || (hasAppliedFilters ? '未找到符合查询条件的用户' : '暂无用户数据')}</p>
                     </div>
                   </td>
                 </tr>
@@ -319,7 +372,7 @@ export function Users() {
                     </td>
                     <td>
                       <span className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium ${statusClassMap[user.status || 'ACTIVE'] || statusClassMap.ACTIVE}`}>
-                        {statusLabelMap[user.status || 'ACTIVE'] || '正常'}
+                        {statusLabelMap[user.status || ''] || '-'}
                       </span>
                     </td>
                     <td>
@@ -423,7 +476,7 @@ export function Users() {
           onClose={() => setRechargingUser(null)}
           onSuccess={() => {
             setRechargingUser(null)
-            loadUsers()
+            refreshUsers()
           }}
         />
       )}

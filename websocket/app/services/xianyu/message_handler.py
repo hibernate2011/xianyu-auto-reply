@@ -23,6 +23,15 @@ from common.utils.xianyu_utils import decrypt
 from common.utils.xianyu_message_parser import decode_first_content, extract_push_message_ids, interpret_content
 
 
+SHIPPING_FEE_NOTICE = "快递已完成取件，请支付快递费"
+
+
+def is_shipping_fee_notice(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    return "".join(text.split()).strip("[]【】。！!").replace(",", "，") == SHIPPING_FEE_NOTICE
+
+
 class MessageHandler:
     """消息处理器
     
@@ -56,6 +65,7 @@ class MessageHandler:
         
         # 消息处理回调
         self._on_chat_message: Optional[Callable] = None
+        self._on_shipping_fee: Optional[Callable] = None
         self._on_system_message: Optional[Callable] = None
         self._on_order_message: Optional[Callable] = None
         self._on_card_message: Optional[Callable] = None  # 卡片消息回调（小刀等）
@@ -74,6 +84,9 @@ class MessageHandler:
             logger.warning(f"【{self.cookie_id}】加载消息等待时间配置失败: {e}，使用默认值3600秒")
             return 3600
     
+    def set_shipping_fee_handler(self, handler: Callable):
+        self._on_shipping_fee = handler
+
     def set_chat_message_handler(self, handler: Callable):
         """设置聊天消息处理回调"""
         self._on_chat_message = handler
@@ -605,8 +618,7 @@ class MessageHandler:
                 parsed_data = json.loads(data)
                 # 处理未加密的消息（如系统提示等）
                 if isinstance(parsed_data, dict) and 'chatType' in parsed_data:
-                    # 系统消息不需要处理，直接返回None
-                    return None
+                    return parsed_data if is_shipping_fee_notice(parsed_data.get("reminderContent")) else None
                 # 过滤不需要打印的消息类型（如商品定价失败通知）
                 biz_type = parsed_data.get('bizType', '') if isinstance(parsed_data, dict) else ''
                 if biz_type not in ('IDLE_SPACE_PRICING',) and not self.is_system_tip_message(parsed_data):
@@ -624,6 +636,38 @@ class MessageHandler:
             logger.debug(f"【{self.cookie_id}】消息解密失败: {safe_str(e)}")
             return None
     
+    def _shipping_fee_chat_id(self, message: dict, parsed: Optional[dict], system_tip: bool) -> Optional[str]:
+        """非运费提醒返回 None，未携带会话 ID 的提醒返回空字符串。"""
+        envelope = message.get("1")
+        if isinstance(envelope, dict):
+            meta = envelope.get("10") or {}
+            cid = envelope.get("2")
+        elif self.is_card_update_message(message):
+            meta = message["4"]
+            cid = message.get("2")
+        else:
+            meta = message
+            cid = message.get("cid")
+        if not isinstance(meta, dict):
+            meta = {}
+
+        if parsed and parsed.get("is_plain_text") and not system_tip:
+            sender = parsed.get("send_user_id")
+            if not (is_xianyu_system_notification_user(sender) or is_xianyu_official_robot_user(sender)):
+                return None
+            return str(cid or "").split("@", 1)[0] if is_shipping_fee_notice(parsed.get("send_message")) else None
+
+        reminder = meta.get("reminderContent")
+        content = (parsed or {}).get("send_message")
+        if not is_shipping_fee_notice(reminder) and not is_shipping_fee_notice(content):
+            if not self.is_card_message(message):
+                return None
+            card = envelope["6"]["3"]
+            summary = card.get("2") if isinstance(card, dict) else None
+            if not is_shipping_fee_notice(summary) and not is_shipping_fee_notice(self.extract_card_title(message)):
+                return None
+        return str(cid or "").split("@", 1)[0]
+
     async def _process_single_message(self, message: dict, websocket) -> bool:
         """处理单条消息（参照旧框架message_handler_core.py）"""
         try:
@@ -635,16 +679,27 @@ class MessageHandler:
                     return True
                 await self.mark_message_processed(message_id)
             
+            # 运费提醒可能是 MsgTips、官方账号文本或交易卡片，需先于通用过滤处理。
+            is_chat = self.is_chat_message(message)
+            parsed = self.parse_chat_message(message) if is_chat else None
+            system_tip = self.is_system_tip_message(message)
+            if self._on_shipping_fee:
+                fee_chat_id = self._shipping_fee_chat_id(message, parsed, system_tip)
+                if fee_chat_id is not None:
+                    if parsed and not system_tip and not self._should_skip_official_robot_message(parsed):
+                        await self._record_mobile_inbox(parsed, message_id)
+                    await self._on_shipping_fee(SHIPPING_FEE_NOTICE, "shipping_fee", fee_chat_id)
+                    return True
+
             # 过滤平台系统提示 / 营销活动类消息（如"打气"任务提醒）：
             # 这类消息会命中 is_chat_message（含 reminderContent），但并非真实聊天，
             # 不触发自动回复，也不记录消息日志，直接跳过。
-            if self.is_system_tip_message(message):
+            if system_tip:
                 logger.debug(f"【{self.cookie_id}】跳过系统提示/营销活动消息")
                 return True
             
             # 判断消息类型并分发
-            if self.is_chat_message(message):
-                parsed = self.parse_chat_message(message)
+            if is_chat:
                 if parsed:
                     # 打印解密后的消息（参照旧框架）
                     self._log_chat_message(parsed)

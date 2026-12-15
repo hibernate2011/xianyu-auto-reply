@@ -251,6 +251,7 @@ class NotificationManager:
             attachment_path: 附件路径（可选）
             verification_url: 验证链接（可选）
         """
+        cooldown_key = notification_type
         reservation = None
         notification_sent = False
         try:
@@ -265,7 +266,9 @@ class NotificationManager:
             else:
                 cooldown_time = self.notification_cooldown
 
-            reservation = self._cooldown.reserve(notification_type, cooldown_time)
+            if notification_type == "shipping_fee":
+                cooldown_key = f"chat:shipping_fee:{chat_id or 'unknown'}"
+            reservation = self._cooldown.reserve(cooldown_key, cooldown_time)
             if reservation is None:
                 logger.warning("相同账号状态通知正在发送或处于冷却期内，跳过重复发送")
                 return
@@ -273,11 +276,12 @@ class NotificationManager:
             notifications = db_manager.get_account_notifications(self.cookie_id, notify_type='account')
 
             if not notifications:
-                logger.warning("未配置消息通知，跳过Token刷新通知")
+                logger.warning("未配置账号状态通知，跳过 {}", notification_type)
                 return
 
             # 构造通知消息 - 根据通知类型使用不同标题
             notification_title_map = {
+                "shipping_fee": "📦 快递费待支付",
                 "password_login_success": "🎉 账号密码登录成功",
                 "password_error": "❌ 账号密码登录失败",
                 "password_login_verification": "⚠️ 需要人脸验证",
@@ -311,7 +315,9 @@ class NotificationManager:
             account_desc = f"{self.cookie_id}({remark})" if remark else self.cookie_id
 
             # 根据不同情况构建通知消息
-            if "滑块验证成功" in error_message:
+            if notification_type == "shipping_fee":
+                notification_msg = f"{notification_title}\n\n{error_message}\n闲鱼账号: {account_desc}\n会话: {chat_id or '未知'}\n"
+            elif "滑块验证成功" in error_message:
                 notification_msg = f"{notification_title}\n\n{error_message}\n\n闲鱼账号: {account_desc}\n时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
             elif "登录成功" in error_message or notification_type == "password_login_success":
                 notification_msg = f"{notification_title}\n\n{error_message}\n\n闲鱼账号: {account_desc}\n时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
@@ -325,6 +331,7 @@ class NotificationManager:
                 notification_msg,
                 attachment_path,
                 template_type="account",
+                title=notification_title if notification_type == "shipping_fee" else None,
                 template_context={
                     "account": account_desc,
                     "account_id": self.cookie_id,
@@ -341,12 +348,12 @@ class NotificationManager:
 
             if notification_sent:
                 next_send_time = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() + cooldown_time))
-                logger.info(f"Token刷新通知已发送，下次可发送时间: {next_send_time}")
+                logger.info("账号状态通知 {} 已发送，下次可发送时间: {}", notification_type, next_send_time)
 
         except Exception as e:
-            logger.exception(f"处理Token刷新通知失败: {self._safe_str(e)}")
+            logger.exception("处理账号状态通知 {} 失败: {}", notification_type, self._safe_str(e))
         finally:
-            self._cooldown.finish(notification_type, reservation, notification_sent)
+            self._cooldown.finish(cooldown_key, reservation, notification_sent)
 
     def _is_normal_token_expiry(self, error_message: str) -> bool:
         """检查是否是正常的令牌过期"""

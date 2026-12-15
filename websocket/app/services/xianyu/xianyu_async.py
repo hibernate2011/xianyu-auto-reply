@@ -721,6 +721,7 @@ class XianyuAsync:
             if not hasattr(self, 'message_handler'):
                 from app.services.xianyu.message_handler import MessageHandler
                 self.message_handler = MessageHandler(self.cookie_id, self.myid)
+                self.message_handler.set_shipping_fee_handler(self.send_token_refresh_notification)
                 
                 # 设置消息处理回调
                 from app.services.xianyu.auto_reply_service import AutoReplyService

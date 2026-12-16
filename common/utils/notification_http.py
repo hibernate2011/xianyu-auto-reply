@@ -155,6 +155,7 @@ _BARK_TEMPLATES = {
 async def send_bark_notification(
     config_data: Dict[str, Any], message: str, *, title: str | None = None,
     template_type: str | None = None, notification_type: str | None = None,
+    account_remark: str | None = None,
 ) -> bool:
     """发送Bark通知"""
     try:
@@ -163,11 +164,11 @@ async def send_bark_notification(
         title = title or config_data.get('title', '闲鱼自动回复通知')
         sound = config_data.get('sound', 'default')
         icon = config_data.get('icon', '')
-        group = config_data.get('group') or 'xianyu'
+        group = (account_remark or "").strip() or "闲鱼"
         shipping_fee = template_type == "account" and notification_type == "shipping_fee"
         if template_type in _BARK_TEMPLATES:
             label, icon_code = _BARK_TEMPLATES[template_type]
-            group = f"{group} · {label}"
+            group = label if template_type in {"monitor", "monitor_ai"} else f"{group} · {label}"
             if shipping_fee:
                 icon_code = "1f69a"
             icon = icon or f"{_BARK_ICON_BASE}/{icon_code}.png"

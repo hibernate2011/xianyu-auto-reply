@@ -341,6 +341,7 @@ class AutoReplyLogsMixin:
                     
                     await dispatch_notification(
                         channel_type, config_data, channel_message, title=title, template_type="chat",
+                        account_remark=remark,
                     )
 
                 except Exception as e:

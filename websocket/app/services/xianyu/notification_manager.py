@@ -136,6 +136,7 @@ class NotificationManager:
                 notifications,
                 notification_msg,
                 template_type="chat",
+                account_remark=remark,
                 title=render_chat_notification_title(template_context["account_remark"], send_message or ""),
                 template_context=template_context,
             )
@@ -219,6 +220,7 @@ class NotificationManager:
                 notifications,
                 notification_message,
                 template_type="delivery",
+                account_remark=remark,
                 template_context={
                     "account": account_desc,
                     "account_id": self.cookie_id,
@@ -331,6 +333,7 @@ class NotificationManager:
                 notification_msg,
                 attachment_path,
                 template_type="account",
+                account_remark=remark,
                 title=notification_title if notification_type == "shipping_fee" else None,
                 template_context={
                     "account": account_desc,
@@ -403,7 +406,7 @@ class NotificationManager:
 
     async def _send_to_channels(self, notifications: list, message: str, attachment_path: str = None,
                                 template_type: str = None, template_context: dict = None, *,
-                                title: str | None = None) -> bool:
+                                title: str | None = None, account_remark: str | None = None) -> bool:
         """发送通知到各个渠道
         
         Args:
@@ -440,6 +443,7 @@ class NotificationManager:
                     channel_type, config_data, channel_message, attachment_path, title=title,
                     template_type=template_type,
                     notification_type=(template_context or {}).get("notification_type"),
+                    account_remark=account_remark,
                 )
                 notification_sent = notification_sent or success
 

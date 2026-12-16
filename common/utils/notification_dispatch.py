@@ -27,6 +27,7 @@ async def dispatch_notification(
     title: str | None = None,
     template_type: str | None = None,
     notification_type: str | None = None,
+    account_remark: str | None = None,
     **email_context,
 ) -> bool:
     """按渠道调用公共发送函数，返回实际结果。
@@ -39,6 +40,7 @@ async def dispatch_notification(
         title: 渠道支持独立标题时使用的标题。
         template_type: 用于 Bark 分组和图标的模板类型。
         notification_type: 账号事件类型，用于识别付运费提醒。
+        account_remark: 用于 Bark 分组的原始账号备注。
         email_context: 邮件日志所需的用户、操作与客户端IP信息。
     Returns:
         仅第三方发送函数确认成功时返回True；不支持的渠道抛出明确错误。
@@ -60,6 +62,7 @@ async def dispatch_notification(
     elif channel_type == "bark":
         success = await send_bark_notification(
             config, message, title=title, template_type=template_type, notification_type=notification_type,
+            account_remark=account_remark,
         )
     else:
         sender = senders.get(channel_type)

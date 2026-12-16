@@ -344,7 +344,7 @@ export async function getMonitoredItems(monitorTaskId?: number, page = 1) {
 }
 
 /** 详情接口按采集记录主键查询，不能使用闲鱼商品 ID。 */
-export async function getMonitorDescription(recordId: string): Promise<string> {
+export async function getMonitorItemDetail(recordId: string): Promise<{ title: string; description: string }> {
   const client = await getApiClient();
   const { data, error } = await client.GET('/api/v1/product-monitor/listing-tasks/items/{item_pk}', {
     params: { path: { item_pk: Number(recordId) } },
@@ -354,16 +354,18 @@ export async function getMonitorDescription(recordId: string): Promise<string> {
   type Fields = Record<string, unknown>;
   const item = unwrapData<{ item?: {
     detail_json?: { itemDO?: Fields };
-    raw_json?: { exContent?: Fields };
+    raw_json?: { exContent?: Fields & { detailParams?: Fields } };
   } }>(data)?.item;
   const search = item?.raw_json?.exContent;
-  for (const source of [item?.detail_json?.itemDO, search, search?.detailParams as Fields | undefined]) {
+  const params = search?.detailParams;
+  const title = typeof params?.title === 'string' ? params.title.trim() : '';
+  for (const source of [item?.detail_json?.itemDO, search, params]) {
     for (const key of ['desc', 'description', 'descText', 'itemDesc']) {
       const value = source?.[key];
-      if (typeof value === 'string' && value.trim()) return value.trim();
+      if (typeof value === 'string' && value.trim()) return { title, description: value.trim() };
     }
   }
-  return '';
+  return { title, description: '' };
 }
 
 // ---------------------------------------------------------------------------

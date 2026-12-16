@@ -1,20 +1,21 @@
 import { useEffect, useState } from 'react';
 import * as Clipboard from 'expo-clipboard';
 import { Alert, Image, Linking, ScrollView, Text, View, useColorScheme } from 'react-native';
-import { getMonitorDescription, type MonitoredItem } from '@/api/wrappers/products';
+import { getMonitorItemDetail, type MonitoredItem } from '@/api/wrappers/products';
 import { Button, FormModal } from '@/components/ui';
 import { colors, spacing, typography } from '@/lib/theme';
 
 export function MonitorItemDetail({ item, onClose }: { item: MonitoredItem; onClose: () => void }) {
   const c = colors[useColorScheme() === 'dark' ? 'dark' : 'light'];
-  const [description, setDescription] = useState(item.recordId ? '正在加载描述…' : '');
+  const [detail, setDetail] = useState({ title: '', description: item.recordId ? '正在加载描述…' : '' });
+  const { title, description } = detail;
 
   useEffect(() => {
     if (!item.recordId) return;
     let current = true;
-    getMonitorDescription(item.recordId).then(
-      (value) => { if (current) setDescription(value); },
-      () => { if (current) setDescription('描述加载失败，可前往闲鱼查看原商品。'); },
+    getMonitorItemDetail(item.recordId).then(
+      (value) => { if (current) setDetail(value); },
+      () => { if (current) setDetail({ title: '', description: '描述加载失败，可前往闲鱼查看原商品。' }); },
     );
     return () => { current = false; };
   }, [item.recordId]);
@@ -48,7 +49,7 @@ export function MonitorItemDetail({ item, onClose }: { item: MonitoredItem; onCl
         {!!item.pic_url && (
           <Image source={{ uri: item.pic_url }} resizeMode="contain" style={{ height: 220, width: '100%' }} />
         )}
-        <Text selectable style={[typography.heading, { color: c.text }]}>{item.title || '未命名商品'}</Text>
+        <Text selectable style={[typography.heading, { color: c.text }]}>{title || item.title || '未命名商品'}</Text>
         <Text style={[typography.heading, { color: c.primary }]}>¥{item.price}</Text>
         {!!description && <Text selectable style={[typography.body, { color: c.text }]}>{description}</Text>}
         {fields.map(([label, value]) => value ? (

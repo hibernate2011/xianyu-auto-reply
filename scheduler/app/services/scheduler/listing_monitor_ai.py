@@ -14,7 +14,7 @@ from common.services.listing_monitor_filters import listing_description
 
 
 _ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
-_MODEL = "google/gemini-decision-1"
+_MODEL = "google/gemini-decision-2"
 _CHOICES = {
     "recommend": "实际出售任务所需商品，当前标价对应实际商品，且有可信证据可按该条件直接拍下。",
     "wanted": "发布者在收购、求购、回收、征集或用求购帖引流，没有实际出售目标商品。",

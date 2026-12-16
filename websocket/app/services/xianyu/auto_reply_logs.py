@@ -339,7 +339,9 @@ class AutoReplyLogsMixin:
                         notification_content,
                     )
                     
-                    await dispatch_notification(channel_type, config_data, channel_message, title=title)
+                    await dispatch_notification(
+                        channel_type, config_data, channel_message, title=title, template_type="chat",
+                    )
 
                 except Exception as e:
                     logger.error(f"【{self.cookie_id}】发送{channel_type}通知失败: {e}")

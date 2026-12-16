@@ -141,7 +141,21 @@ async def send_feishu_notification(config_data: Dict[str, Any], message: str) ->
 
 
 
-async def send_bark_notification(config_data: Dict[str, Any], message: str, *, title: str | None = None) -> bool:
+# Twemoji by Twitter and contributors (CC BY 4.0), https://github.com/twitter/twemoji
+_BARK_ICON_BASE = "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72"
+_BARK_TEMPLATES = {
+    "chat": ("聊天消息", "1f4ac"),
+    "delivery": ("自动发货", "1f4e6"),
+    "account": ("账号状态", "1f464"),
+    "monitor": ("商品监控", "1f50d"),
+    "monitor_ai": ("AI 商品推荐", "1f916"),
+}
+
+
+async def send_bark_notification(
+    config_data: Dict[str, Any], message: str, *, title: str | None = None,
+    template_type: str | None = None, notification_type: str | None = None,
+) -> bool:
     """发送Bark通知"""
     try:
         server_url = config_data.get('server_url', 'https://api.day.app').rstrip('/')
@@ -149,7 +163,14 @@ async def send_bark_notification(config_data: Dict[str, Any], message: str, *, t
         title = title or config_data.get('title', '闲鱼自动回复通知')
         sound = config_data.get('sound', 'default')
         icon = config_data.get('icon', '')
-        group = config_data.get('group', 'xianyu')
+        group = config_data.get('group') or 'xianyu'
+        shipping_fee = template_type == "account" and notification_type == "shipping_fee"
+        if template_type in _BARK_TEMPLATES:
+            label, icon_code = _BARK_TEMPLATES[template_type]
+            group = f"{group} · {label}"
+            if shipping_fee:
+                icon_code = "1f69a"
+            icon = icon or f"{_BARK_ICON_BASE}/{icon_code}.png"
         url = config_data.get('url', '')
 
         if not device_key:
@@ -164,6 +185,8 @@ async def send_bark_notification(config_data: Dict[str, Any], message: str, *, t
             "sound": sound,
             "group": group
         }
+        if shipping_fee:
+            data["level"] = "critical"
         if icon:
             data["icon"] = icon
         if url:

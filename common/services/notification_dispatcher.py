@@ -131,6 +131,7 @@ async def _send_monitor_notification(
             config,
             message,
             title="商品推荐" if event_type == MONITOR_AI_NOTIFICATION_TYPE else None,
+            template_type=event_type,
             owner_id=owner_id,
             trigger_operation=trigger_operation,
         )

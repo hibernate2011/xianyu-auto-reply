@@ -25,6 +25,8 @@ async def dispatch_notification(
     attachment_path: str | None = None,
     *,
     title: str | None = None,
+    template_type: str | None = None,
+    notification_type: str | None = None,
     **email_context,
 ) -> bool:
     """按渠道调用公共发送函数，返回实际结果。
@@ -35,6 +37,8 @@ async def dispatch_notification(
         message: 已渲染的通知内容。
         attachment_path: 邮件附件路径。
         title: 渠道支持独立标题时使用的标题。
+        template_type: 用于 Bark 分组和图标的模板类型。
+        notification_type: 账号事件类型，用于识别付运费提醒。
         email_context: 邮件日志所需的用户、操作与客户端IP信息。
     Returns:
         仅第三方发送函数确认成功时返回True；不支持的渠道抛出明确错误。
@@ -44,7 +48,6 @@ async def dispatch_notification(
         "dingtalk": send_dingtalk_notification,
         "feishu": send_feishu_notification,
         "lark": send_feishu_notification,
-        "bark": send_bark_notification,
         "webhook": send_webhook_notification,
         "wechat": send_wechat_notification,
         "wechat_work": send_wechat_notification,
@@ -54,11 +57,15 @@ async def dispatch_notification(
     }
     if channel_type == "email":
         success = await send_email_notification(config, message, attachment_path, title=title, **email_context)
+    elif channel_type == "bark":
+        success = await send_bark_notification(
+            config, message, title=title, template_type=template_type, notification_type=notification_type,
+        )
     else:
         sender = senders.get(channel_type)
         if sender is None:
             raise ValueError(f"不支持的通知渠道类型：{channel_type}")
-        if title is not None and channel_type in {"ding_talk", "dingtalk", "bark", "pushplus"}:
+        if title is not None and channel_type in {"ding_talk", "dingtalk", "pushplus"}:
             success = await sender(config, message, title=title)
         else:
             success = await sender(config, message)

@@ -437,7 +437,9 @@ class NotificationManager:
                 ) if template_type else message
 
                 success = await dispatch_notification(
-                    channel_type, config_data, channel_message, attachment_path, title=title
+                    channel_type, config_data, channel_message, attachment_path, title=title,
+                    template_type=template_type,
+                    notification_type=(template_context or {}).get("notification_type"),
                 )
                 notification_sent = notification_sent or success
 

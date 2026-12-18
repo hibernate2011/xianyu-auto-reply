@@ -57,4 +57,5 @@ class ShippingFeeTests(IsolatedAsyncioTestCase):
             await manager.send_token_refresh_notification(SHIPPING_FEE_NOTICE, "shipping_fee", cid)
         db.get_account_notifications.assert_called_with("seller", notify_type="account")
         self.assertEqual(dispatch.await_count, 2)
+        self.assertEqual(dispatch.await_args.kwargs["title"], "【店铺】📦 快递费待支付")
         self.assertEqual(dispatch.await_args.args[2], f"店铺 43 {SHIPPING_FEE_NOTICE}")

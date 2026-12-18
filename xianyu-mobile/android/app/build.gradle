@@ -104,8 +104,8 @@ android {
         if (System.getProperty('os.name').startsWith('Windows')) {
             externalNativeBuild.cmake.arguments '-DCMAKE_OBJECT_PATH_MAX=258'
         }
-        versionCode 12
-        versionName "1.0.12"
+        versionCode 13
+        versionName "1.0.13"
 
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
     }

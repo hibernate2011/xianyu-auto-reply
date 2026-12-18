@@ -2,7 +2,7 @@
   "expo": {
     "name": "闲鱼管家",
     "slug": "xianyu-mobile",
-    "version": "1.0.12",
+    "version": "1.0.13",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -12,7 +12,7 @@
       "bundleIdentifier": "com.xianyu.mobile"
     },
     "android": {
-      "versionCode": 12,
+      "versionCode": 13,
       "package": "com.xianyu.mobile",
       "usesCleartextTraffic": true,
       "adaptiveIcon": {

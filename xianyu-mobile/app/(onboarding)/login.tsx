@@ -12,7 +12,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { useColorScheme } from 'react-native';
-import { Eye, EyeOff } from 'lucide-react-native';
+import * as SecureStore from 'expo-secure-store';
+import { Eye, EyeOff, Square, SquareCheck } from 'lucide-react-native';
 import { Button, Input, Card } from '@/components/ui';
 import { GeetestCaptcha } from '@/components/GeetestCaptcha';
 import { colors, spacing, typography } from '@/lib/theme';
@@ -57,27 +58,62 @@ function useCountdown() {
   return { countdown, start, running: countdown > 0 };
 }
 
+const credentialsKey = 'remembered-login';
+
+function readCredentials(server: string | null) {
+  if (Platform.OS === 'web' || !server) return null;
+  try {
+    const saved = JSON.parse(SecureStore.getItem(credentialsKey) ?? 'null');
+    if (saved?.server === server && ['account', 'email'].includes(saved.tab)
+        && typeof saved.name === 'string' && typeof saved.password === 'string') {
+      return saved as { tab: 'account' | 'email'; name: string; password: string };
+    }
+  } catch {
+    // 系统密钥失效时仍允许手动登录。
+  }
+  return null;
+}
+
 export default function LoginScreen() {
+  const serverUrl = useConfigStore((s) => s.serverUrl);
+  return <LoginForm key={serverUrl} serverUrl={serverUrl} />;
+}
+
+function LoginForm({ serverUrl }: { serverUrl: string | null }) {
   const scheme = useColorScheme();
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];
   const router = useRouter();
   const setAuth = useAuthStore((s) => s.setAuth);
-  const serverUrl = useConfigStore((s) => s.serverUrl);
+  const [saved] = useState(() => readCredentials(serverUrl));
+  const [tab, setTab] = useState<Tab>(saved?.tab ?? 'account');
+  const [remember, setRemember] = useState(!!saved);
+  const [forgetting, setForgetting] = useState(false);
 
-  const [tab, setTab] = useState<Tab>('account');
+  async function toggleRemember() {
+    if (!remember) return setRemember(true);
+    setForgetting(true);
+    try {
+      await SecureStore.deleteItemAsync(credentialsKey);
+      setRemember(false);
+    } catch {
+      Alert.alert('无法清除保存的密码', '请重试');
+    } finally {
+      setForgetting(false);
+    }
+  }
 
   // 公共设置
   const [captchaEnabled, setCaptchaEnabled] = useState(false);
   const [registrationEnabled, setRegistrationEnabled] = useState(false);
 
   // 账号登录
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+  const [username, setUsername] = useState(saved?.tab === 'account' ? saved.name : '');
+  const [password, setPassword] = useState(saved?.tab === 'account' ? saved.password : '');
   const [showPassword, setShowPassword] = useState(false);
 
   // 邮箱登录
-  const [email, setEmail] = useState('');
-  const [emailPassword, setEmailPassword] = useState('');
+  const [email, setEmail] = useState(saved?.tab === 'email' ? saved.name : '');
+  const [emailPassword, setEmailPassword] = useState(saved?.tab === 'email' ? saved.password : '');
   const [showEmailPassword, setShowEmailPassword] = useState(false);
 
   // 验证码登录
@@ -120,6 +156,17 @@ export default function LoginScreen() {
       const user = extractUser(resp);
       if (user) {
         await setAuth(resp.token, resp.refresh_token ?? '', user);
+        if (remember && tab !== 'code' && serverUrl) {
+          try {
+            await SecureStore.setItemAsync(credentialsKey, JSON.stringify({
+              server: serverUrl, tab,
+              name: (tab === 'account' ? username : email).trim(),
+              password: tab === 'account' ? password : emailPassword,
+            }));
+          } catch {
+            Alert.alert('已登录，但未能保存账号密码');
+          }
+        }
         router.replace('/(tabs)/messages');
       } else {
         Alert.alert('登录失败', '响应数据不完整');
@@ -469,6 +516,14 @@ export default function LoginScreen() {
             </Card>
           )}
 
+          {tab !== 'code' && Platform.OS !== 'web' && (
+            <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: remember }}
+              disabled={loading || forgetting} onPress={toggleRemember}
+              style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingVertical: spacing.sm }}>
+              {remember ? <SquareCheck size={20} color={c.primary} /> : <Square size={20} color={c.textSecondary} />}
+              <Text style={{ color: c.text }}>记住账号和密码</Text>
+            </Pressable>
+          )}
           {tab === 'account' && captchaEnabled && (
             <Button
               label={geetestResult ? '✓ 已完成滑块验证' : '完成滑块验证'}

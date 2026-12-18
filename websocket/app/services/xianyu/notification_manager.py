@@ -318,6 +318,7 @@ class NotificationManager:
 
             # 根据不同情况构建通知消息
             if notification_type == "shipping_fee":
+                notification_title = f"【{remark.strip() or self.cookie_id}】{notification_title}"
                 notification_msg = f"{notification_title}\n\n{error_message}\n闲鱼账号: {account_desc}\n会话: {chat_id or '未知'}\n"
             elif "滑块验证成功" in error_message:
                 notification_msg = f"{notification_title}\n\n{error_message}\n\n闲鱼账号: {account_desc}\n时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"

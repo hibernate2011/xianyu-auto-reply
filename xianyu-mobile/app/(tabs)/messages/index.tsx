@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, FlatList, Image, Modal, Pressable, RefreshControl, StyleSheet,
+  ActivityIndicator, Alert, FlatList, Image, Modal, Pressable, RefreshControl, StyleSheet,
   Text, TextInput, View, useColorScheme,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -124,6 +124,40 @@ export default function MessagesScreen() {
     void load('refresh');
   }
 
+  const [markingAll, setMarkingAll] = useState(false);
+
+  async function markAllRead() {
+    const sameSession = () => useConfigStore.getState().serverUrl === server
+      && useAuthStore.getState().token === authToken;
+    setMarkingAll(true);
+    setActionError('');
+    try {
+      // 先取完快照，避免写入已读后分页结果发生偏移。
+      const pending = new Map<string, InboxConversation>();
+      let cursor: string | undefined;
+      do {
+        if (!sameSession()) return;
+        const page = await getInbox({ account_id: accountId, unread_only: true, search: '', limit: 200, cursor });
+        for (const row of page.conversations) pending.set(conversationKey(row), row);
+        cursor = page.nextCursor || undefined;
+      } while (cursor);
+
+      const snapshot = Array.from(pending.values());
+      let failed = 0;
+      for (let i = 0; i < snapshot.length; i += 4) {
+        if (!sameSession()) return;
+        const results = await Promise.allSettled(snapshot.slice(i, i + 4).map(markConversationRead));
+        failed += results.filter((result) => result.status === 'rejected').length;
+      }
+      if (failed) setActionError(`${failed} 个会话标记失败，请重试`);
+    } catch {
+      setActionError('全部已读失败，请重试');
+    } finally {
+      setMarkingAll(false);
+      useInboxStore.getState().invalidate();
+    }
+  }
+
   async function markRead(row: InboxConversation) {
     if (!row.unreadCount) return;
     setActionError('');
@@ -184,6 +218,16 @@ export default function MessagesScreen() {
             </Text>
           </Pressable>
         ))}
+        <Pressable accessibilityRole="button" disabled={markingAll || !activeUnread}
+          style={[styles.filter, { marginLeft: 'auto' }]}
+          onPress={() => Alert.alert('全部已读', `将「${account?.name ?? '全部账号'}」的所有会话标为已读？包括搜索结果以外的会话。`, [
+            { text: '取消', style: 'cancel' },
+            { text: '全部已读', onPress: () => void markAllRead() },
+          ])}>
+          <Text style={[typography.caption, { color: activeUnread ? c.primaryHover : c.textMuted }]}>
+            {markingAll ? '处理中…' : '全部已读'}
+          </Text>
+        </Pressable>
       </View>
 
       <PushNotice />
